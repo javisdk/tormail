@@ -85,6 +85,10 @@ validate_account() {
     echo "Invalid account name: $name (use lowercase ASCII, digits, '.', '_', or '-')" >&2
     exit 1
   fi
+  if [[ "$name" == "active-onion" || "$name" == "backup-passphrase" ]]; then
+    echo "Reserved account name rejected: $name" >&2
+    exit 1
+  fi
 }
 
 validate_passphrase_file() {
@@ -105,6 +109,7 @@ validate_passphrase_file() {
     exit 1
   fi
   python3 - "$file" <<'PY'
+import errno
 import os
 import stat
 import sys
@@ -112,11 +117,24 @@ import sys
 flags = os.O_RDONLY | os.O_NOFOLLOW
 if hasattr(os, "O_NONBLOCK"):
     flags |= os.O_NONBLOCK
-fd = os.open(sys.argv[1], flags)
+try:
+    fd = os.open(sys.argv[1], flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        raise SystemExit("Passphrase file must not be a symlink") from exc
+    raise
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise SystemExit("Passphrase file must be a regular file")
+    if st.st_nlink != 1:
+        raise SystemExit("Passphrase file must not have multiple hard links")
+    if st.st_uid != 0:
+        raise SystemExit(f"Passphrase file must be owned by root (uid 0), got uid {st.st_uid}")
+    if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+        raise SystemExit(
+            f"Insecure permissions on passphrase file ({stat.S_IMODE(st.st_mode):04o}); expected 0600 or 0400"
+        )
     if st.st_size > 1024:
         raise SystemExit("Passphrase file must not exceed 1024 bytes")
 except BaseException:
@@ -135,7 +153,13 @@ if not raw.endswith(b"\n"):
 body = raw[:-1]
 if b"\n" in body or not body:
     raise SystemExit("Passphrase file must contain a single non-empty line")
-if not body.strip():
+try:
+    text = body.decode("utf-8")
+except UnicodeDecodeError as exc:
+    raise SystemExit("Passphrase file must be valid UTF-8") from exc
+if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+    raise SystemExit("Passphrase file must not contain control characters")
+if not text.strip():
     raise SystemExit("Passphrase file must not be whitespace-only")
 PY
 }
@@ -151,6 +175,14 @@ fi
 if [[ -n "$BACKUP_DIR" ]]; then
   validate_abs_path TORMAIL_BACKUP_DIR "$BACKUP_DIR"
 fi
+if [[ -n "${TMPDIR:-}" ]]; then
+  validate_abs_path TMPDIR "$TMPDIR"
+  tmpdir_real="$(realpath -m -- "$TMPDIR")"
+  if [[ -L "$TMPDIR" || "$TMPDIR" != "$tmpdir_real" ]]; then
+    echo "TMPDIR must not be a symlink or traverse symlinked parents; use the canonical path: $TMPDIR" >&2
+    exit 1
+  fi
+fi
 
 paths_overlap() {
   local a="$1" b="$2"
@@ -163,6 +195,9 @@ tor_real="$(realpath -m -- "$TOR_DIR")"
 vmail_real="$(realpath -m -- "$VMAIL_DIR")"
 var_lib_tor_real="$(realpath -m -- /var/lib/tor)"
 run_tor_real="$(realpath -m -- /run/tor)"
+etc_postfix_real="$(realpath -m -- /etc/postfix)"
+etc_dovecot_real="$(realpath -m -- /etc/dovecot)"
+etc_tor_real="$(realpath -m -- /etc/tor)"
 
 if [[ "$pass_real" == "$secrets_real/active-onion" ]]; then
   echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not point to $SECRETS_DIR/active-onion" >&2
@@ -179,22 +214,24 @@ for entry in "TORMAIL_ACCOUNT_A|$ACCOUNT_A" "TORMAIL_ACCOUNT_B|$ACCOUNT_B"; do
     exit 1
   fi
 done
+if [[ "$ACCOUNT_A" == "$ACCOUNT_B" ]]; then
+  echo "TORMAIL_ACCOUNT_A and TORMAIL_ACCOUNT_B must be different" >&2
+  exit 1
+fi
 
+backup_real="$(realpath -m -- "${BACKUP_DIR:-/backup}")"
 pass_forbidden_entries=(
+  "TORMAIL_BACKUP_DIR|$backup_real"
   "TORMAIL_VMAIL_DIR|$vmail_real"
   "TORMAIL_TOR_DIR|$tor_real"
   "/var/lib/tor|$var_lib_tor_real"
   "/run/tor|$run_tor_real"
   "/run/tormail|$(realpath -m -- /run/tormail)"
   "/run/dovecot|$(realpath -m -- /run/dovecot)"
-  "/etc/postfix|$(realpath -m -- /etc/postfix)"
-  "/etc/dovecot|$(realpath -m -- /etc/dovecot)"
-  "/etc/tor|$(realpath -m -- /etc/tor)"
+  "/etc/postfix|$etc_postfix_real"
+  "/etc/dovecot|$etc_dovecot_real"
+  "/etc/tor|$etc_tor_real"
 )
-if [[ -n "$BACKUP_DIR" ]]; then
-  backup_real="$(realpath -m -- "$BACKUP_DIR")"
-  pass_forbidden_entries=("TORMAIL_BACKUP_DIR|$backup_real" "${pass_forbidden_entries[@]}")
-fi
 
 for pass_forbidden in "${pass_forbidden_entries[@]}"; do
   fb_label="${pass_forbidden%%|*}"
@@ -204,6 +241,31 @@ for pass_forbidden in "${pass_forbidden_entries[@]}"; do
     exit 1
   fi
 done
+
+if [[ -n "${TMPDIR:-}" ]]; then
+  for tmp_forbidden in \
+    "TORMAIL_TOR_DIR|$tor_real" \
+    "TORMAIL_VMAIL_DIR|$vmail_real" \
+    "TORMAIL_SECRETS_DIR|$secrets_real" \
+    "TORMAIL_BACKUP_DIR|$backup_real" \
+    "/var/lib/tor|$var_lib_tor_real" \
+    "/run/tor|$run_tor_real" \
+    "/run/tormail|$(realpath -m -- /run/tormail)" \
+    "/run/dovecot|$(realpath -m -- /run/dovecot)" \
+    "/var/lib/postfix|$(realpath -m -- /var/lib/postfix)" \
+    "/var/lib/dovecot|$(realpath -m -- /var/lib/dovecot)" \
+    "/var/spool|$(realpath -m -- /var/spool)" \
+    "/etc/postfix|$etc_postfix_real" \
+    "/etc/dovecot|$etc_dovecot_real" \
+    "/etc/tor|$etc_tor_real"; do
+    fb_label="${tmp_forbidden%%|*}"
+    fb_path="${tmp_forbidden#*|}"
+    if paths_overlap "$tmpdir_real" "$fb_path"; then
+      echo "TMPDIR ($tmpdir_real) must not overlap $fb_label ($fb_path)" >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ -L "$TOR_DIR" || "$TOR_DIR" != "$tor_real" ]]; then
   echo "TORMAIL_TOR_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $TOR_DIR" >&2
@@ -219,6 +281,10 @@ if [[ -L "$SECRETS_DIR" || "$SECRETS_DIR" != "$secrets_real" ]]; then
 fi
 if [[ -L "$PASSPHRASE_FILE" || "$PASSPHRASE_FILE" != "$pass_real" ]]; then
   echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not be a symlink or traverse symlinked parents; use the canonical path: $PASSPHRASE_FILE" >&2
+  exit 1
+fi
+if [[ -n "$BACKUP_DIR" && ( -L "$BACKUP_DIR" || "$BACKUP_DIR" != "$backup_real" ) ]]; then
+  echo "TORMAIL_BACKUP_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $BACKUP_DIR" >&2
   exit 1
 fi
 
@@ -263,19 +329,237 @@ fi
 
 tmpdir="$(mktemp -d -p "$tmp_base" tormail-restore.XXXXXX)"
 chmod 0700 "$tmpdir"
-trap 'rm -rf -- "$tmpdir"' EXIT
+gpg_home=""
+active_pid=""
+
+is_pid_alive() {
+  local pid="$1" stat_line="" state=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  if [[ ! -e "/proc/self" ]]; then
+    return 0
+  fi
+  stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
+  stat_line="${stat_line##*) }"
+  state="${stat_line%% *}"
+  [[ -n "$state" && "$state" != "Z" && "$state" != "X" && "$state" != "x" ]]
+}
+
+cleanup() {
+  trap '' TERM INT HUP
+  if [[ -n "$gpg_home" ]]; then
+    gpgconf --homedir "$gpg_home" --kill gpg-agent >/dev/null 2>&1 || true
+    gpgconf --homedir "$gpg_home" --remove-socketdir >/dev/null 2>&1 || true
+    gpg_home=""
+  fi
+  if [[ -n "$tmpdir" ]]; then
+    rm -rf -- "$tmpdir"
+    tmpdir=""
+  fi
+}
+
+on_signal() {
+  local code="$1" i
+  trap - EXIT
+  trap '' TERM INT HUP
+  if [[ -n "$active_pid" ]]; then
+    kill -TERM "$active_pid" 2>/dev/null || true
+    for (( i=0; i<40; i++ )); do
+      if ! is_pid_alive "$active_pid"; then
+        break
+      fi
+      sleep 0.1
+    done
+    if is_pid_alive "$active_pid"; then
+      kill -KILL "$active_pid" 2>/dev/null || true
+    fi
+    wait "$active_pid" 2>/dev/null || true
+    active_pid=""
+  fi
+  cleanup
+  exit "$code"
+}
+
+trap cleanup EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
+
 gpg_home="$tmpdir/gnupg"
 mkdir -m 0700 "$gpg_home"
 tar_tmp="$tmpdir/archive.tar.gz"
 extract_dir="$tmpdir/extracted"
 mkdir -m 0700 "$extract_dir"
 
+run_gpg_with_passphrase() {
+  local pass_file="$1" ghome="$2" out_file="$3" enc_archive="$4"
+  exec python3 - "$pass_file" "$ghome" "$out_file" "$enc_archive" <<'PY'
+import errno
+import os
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+def open_and_validate_passphrase(path: str) -> int:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit("Passphrase file must not be a symlink") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("Passphrase file must be a regular file")
+        if st.st_nlink != 1:
+            raise SystemExit("Passphrase file must not have multiple hard links")
+        if st.st_uid != 0:
+            raise SystemExit(f"Passphrase file must be owned by root (uid 0), got uid {st.st_uid}")
+        if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+            raise SystemExit(
+                f"Insecure permissions on passphrase file ({stat.S_IMODE(st.st_mode):04o}); expected 0600 or 0400"
+            )
+        if st.st_size > 1024:
+            raise SystemExit("Passphrase file must not exceed 1024 bytes")
+        chunks = bytearray()
+        while len(chunks) <= 1024:
+            chunk = os.read(fd, 1025 - len(chunks))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        raw = bytes(chunks)
+        if len(raw) > 1024:
+            raise SystemExit("Passphrase file must not exceed 1024 bytes")
+        if b"\x00" in raw:
+            raise SystemExit("Passphrase file must not contain NUL bytes")
+        if b"\r" in raw:
+            raise SystemExit("Passphrase file must use LF line endings (no CR bytes)")
+        if not raw.endswith(b"\n"):
+            raise SystemExit("Passphrase file must end with a single LF newline")
+        body = raw[:-1]
+        if b"\n" in body or not body:
+            raise SystemExit("Passphrase file must contain a single non-empty line")
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SystemExit("Passphrase file must be valid UTF-8") from exc
+        if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text):
+            raise SystemExit("Passphrase file must not contain control characters")
+        if not text.strip():
+            raise SystemExit("Passphrase file must not be whitespace-only")
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def main() -> int:
+    pass_file, ghome, out_file, enc_archive = sys.argv[1:]
+    fd = open_and_validate_passphrase(pass_file)
+    gpg_cmd = [
+        "gpg",
+        "--no-options",
+        "--homedir",
+        ghome,
+        "--batch",
+        "--pinentry-mode",
+        "loopback",
+        "--passphrase-fd",
+        str(fd),
+        "--no-symkey-cache",
+        "--output",
+        out_file,
+        "--decrypt",
+        "--",
+        enc_archive,
+    ]
+    procs: list[subprocess.Popen[bytes]] = []
+    interrupted_sig = 0
+
+    def stop_children() -> None:
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 2.0
+        for proc in procs:
+            if proc.poll() is None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        nonlocal interrupted_sig
+        interrupted_sig = signum
+        for proc in list(procs):
+            if proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, handle_signal)
+
+    try:
+        gpg_proc = subprocess.Popen(gpg_cmd, pass_fds=(fd,))
+        procs.append(gpg_proc)
+    except BaseException:
+        stop_children()
+        raise
+    finally:
+        os.close(fd)
+
+    while True:
+        if interrupted_sig:
+            stop_children()
+            return 128 + interrupted_sig
+        try:
+            rc = gpg_proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if interrupted_sig:
+        stop_children()
+        return 128 + interrupted_sig
+    return rc if rc >= 0 else (128 + abs(rc))
+
+
+raise SystemExit(main())
+PY
+}
+
 printf 'Archive: %s\n' "$archive"
 # Decrypt to a private temp file first so GPG finishes verifying integrity
 # (MDC/AEAD) before tar parses any decrypted bytes.
-gpg --no-options --homedir "$gpg_home" --batch --pinentry-mode loopback \
-  --passphrase-fd 3 --no-symkey-cache \
-  --output "$tar_tmp" --decrypt -- "$archive" 3<"$PASSPHRASE_FILE"
+set +e
+run_gpg_with_passphrase "$PASSPHRASE_FILE" "$gpg_home" "$tar_tmp" "$archive" &
+active_pid=$!
+wait "$active_pid"
+gpg_rc=$?
+active_pid=""
+set -e
+if (( gpg_rc != 0 )); then
+  exit "$gpg_rc"
+fi
 chmod 0600 "$tar_tmp"
 
 # Reject path traversal, absolute paths, links, special device entries, and
@@ -285,7 +569,8 @@ if [[ ! "$extract_free_kb" =~ ^[0-9]+$ ]]; then
   echo "Unable to determine available free space in $tmp_base before extraction" >&2
   exit 1
 fi
-python3 - "$tar_tmp" "$extract_free_kb" <<'PY'
+inspect_archive_safety() {
+  exec python3 - "$1" "$2" <<'PY'
 from pathlib import PurePosixPath
 import sys
 import tarfile
@@ -321,8 +606,29 @@ with tarfile.open(sys.argv[1], "r:gz") as tf:
                 f"(> {max_total_bytes} bytes, available {avail_bytes} bytes)"
             )
 PY
+}
 
-tar --no-same-owner --no-same-permissions -xzf "$tar_tmp" -C "$extract_dir"
+set +e
+inspect_archive_safety "$tar_tmp" "$extract_free_kb" &
+active_pid=$!
+wait "$active_pid"
+inspect_rc=$?
+active_pid=""
+set -e
+if (( inspect_rc != 0 )); then
+  exit "$inspect_rc"
+fi
+
+set +e
+tar --no-same-owner --no-same-permissions -xzf "$tar_tmp" -C "$extract_dir" &
+active_pid=$!
+wait "$active_pid"
+tar_rc=$?
+active_pid=""
+set -e
+if (( tar_rc != 0 )); then
+  exit "$tar_rc"
+fi
 rm -f -- "$tar_tmp"
 
 pairs=(
@@ -354,8 +660,12 @@ done
 for entry in "${pairs[@]}"; do
   label="${entry%%|*}"
   path="${entry#*|}"
-  if [[ ! -f "$extract_dir$path" ]]; then
-    echo "Missing required file in restored archive: $label ($path)" >&2
+  if [[ -L "$path" || ! -f "$path" ]]; then
+    echo "Missing or non-regular live file: $label ($path)" >&2
+    exit 1
+  fi
+  if [[ -L "$extract_dir$path" || ! -f "$extract_dir$path" ]]; then
+    echo "Missing or non-regular file in restored archive: $label ($path)" >&2
     exit 1
   fi
   cmp -- "$path" "$extract_dir$path"
@@ -382,7 +692,7 @@ fi
 
 relative="${message#"$extract_dir"}"
 live_match=""
-if [[ -f "$relative" ]]; then
+if [[ ! -L "$relative" && -f "$relative" ]]; then
   live_match="$relative"
 else
   msg_name="$(basename -- "$relative")"
@@ -398,7 +708,7 @@ else
     prev_nullglob="$(shopt -p nullglob || true)"
     shopt -s dotglob nullglob
     for candidate in "$maildir_cur"/*; do
-      [[ -f "$candidate" ]] || continue
+      [[ ! -L "$candidate" && -f "$candidate" ]] || continue
       cand_name="$(basename -- "$candidate")"
       if [[ "$cand_name" == "$base_id" || "$cand_name" == "${base_id}:2,"* ]]; then
         live_match="$candidate"
@@ -412,6 +722,10 @@ fi
 
 if [[ -z "$live_match" ]]; then
   echo "Restored Maildir message not found on live filesystem: $relative" >&2
+  exit 1
+fi
+if [[ -L "$live_match" || ! -f "$live_match" ]]; then
+  echo "Live Maildir match must be a regular file (not a symlink): $live_match" >&2
   exit 1
 fi
 

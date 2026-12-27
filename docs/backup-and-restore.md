@@ -8,11 +8,12 @@ Tormail provides two scripts for symmetric AES-256 GPG backups and non-destructi
 ## Create a Passphrase
 
 ```bash
+umask 077
 openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase
 chmod 0600 /var/lib/tormail-secrets/backup-passphrase
 ```
 
-The passphrase file must be owned by **root (`uid 0`)**, contain a **single non-empty LF-terminated line** (no CR bytes or extra lines, max 1024 bytes), and have restrictive permissions (`0600` or `0400`). Both `backup-encrypted.sh` and `verify-restore.sh` reject non-root ownership, oversized/multi-line, or world/group-readable passphrase files.
+The passphrase file must be a regular, non-hardlinked (`st_nlink == 1`) file owned by **root (`uid 0`)**, contain a **single non-empty valid UTF-8 LF-terminated line** (no CR/NUL bytes, no C0/DEL/C1 control characters, not whitespace-only, no extra lines, max 1024 bytes), and have restrictive permissions (`0600` or `0400`). Both `backup-encrypted.sh` and `verify-restore.sh` reject symlinks, hardlinks, non-root ownership, invalid UTF-8/control characters, whitespace-only or oversized/multi-line content, or world/group-readable passphrase files.
 
 Store a separate copy of the passphrase **outside** the server. Without it, encrypted archives cannot be recovered.
 
@@ -33,7 +34,7 @@ sudo /opt/tormail/scripts/verify-restore.sh /backup/tormail-<timestamp>-<rand>.t
 ## Docker Compose
 
 ```bash
-docker compose exec -T tormail sh -c 'openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
+docker compose exec -T tormail sh -c 'umask 077 && openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
 ARCHIVE="$(docker compose exec -T tormail /opt/tormail/scripts/backup-encrypted.sh)"
 docker compose exec -T tormail /opt/tormail/scripts/verify-restore.sh --require-message "$ARCHIVE"
 ```
@@ -56,5 +57,5 @@ fi
 ## Operational Caveats
 
 - **Off-host copies:** RAID 1 protects against a single disk failure, not host loss or deletion. Always copy encrypted backup archives off-host and retain the decryption passphrase separately.
-- **`/dev/shm` sizing:** `verify-restore.sh` prefers `/dev/shm` for decrypted temporary extraction to keep plaintext in memory. Docker defaults `/dev/shm` to 64 MB; for larger mailboxes, increase `shm_size` in Compose (otherwise the script warns on stderr and falls back to `${TMPDIR:-/tmp}`).
+- **`/dev/shm` sizing and `TMPDIR`:** `verify-restore.sh` prefers `/dev/shm` for decrypted temporary extraction to keep plaintext in memory. Docker defaults `/dev/shm` to 64 MB; for larger mailboxes, increase `shm_size` in Compose (otherwise the script warns on stderr and falls back to `${TMPDIR:-/tmp}`). Whenever `TMPDIR` is set, `backup-encrypted.sh`, `verify-restore.sh`, and `configure-mail.sh` require it to be a canonical absolute path (no relative paths, trailing slashes, `..`, or symlinked parents).
 - **Single-message sampling:** `verify-restore.sh` byte-compares one sampled Maildir message from `new/` (falling back to `cur/`). It does not compare every message in the mailbox.

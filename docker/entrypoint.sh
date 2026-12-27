@@ -178,6 +178,9 @@ is_pid_alive() {
   local pid="$1" stat_line="" state=""
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   kill -0 "$pid" >/dev/null 2>&1 || return 1
+  if [[ ! -e "/proc/self" ]]; then
+    return 0
+  fi
   stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
   stat_line="${stat_line##*) }"
   state="${stat_line%% *}"
@@ -185,6 +188,7 @@ is_pid_alive() {
 }
 
 tor_pid=""
+cfg_pid=""
 services_stopped=0
 
 stop_services() {
@@ -192,28 +196,86 @@ stop_services() {
     return 0
   fi
   services_stopped=1
-  local dovecot_pid=""
+  if [[ -n "$cfg_pid" ]]; then
+    if is_pid_alive "$cfg_pid"; then
+      kill -TERM "$cfg_pid" >/dev/null 2>&1 || true
+      for _ in $(seq 1 16); do
+        if ! is_pid_alive "$cfg_pid"; then
+          break
+        fi
+        sleep 0.25
+      done
+      if is_pid_alive "$cfg_pid"; then
+        kill -KILL "$cfg_pid" >/dev/null 2>&1 || true
+        for _ in $(seq 1 4); do
+          if ! is_pid_alive "$cfg_pid"; then
+            break
+          fi
+          sleep 0.25
+        done
+      fi
+    fi
+    wait "$cfg_pid" >/dev/null 2>&1 || true
+    cfg_pid=""
+  fi
+  local dovecot_pid="" pid=""
+  local -a stop_pids=()
   postfix stop >/dev/null 2>&1 || true
   dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
   if [[ -n "$dovecot_pid" ]] && is_pid_alive "$dovecot_pid"; then
-    kill -TERM "$dovecot_pid" >/dev/null 2>&1 || true
-    for _ in $(seq 1 20); do
-      if ! is_pid_alive "$dovecot_pid"; then
+    stop_pids+=("$dovecot_pid")
+  fi
+  if [[ -n "$tor_pid" ]] && is_pid_alive "$tor_pid"; then
+    stop_pids+=("$tor_pid")
+  fi
+  if (( ${#stop_pids[@]} > 0 )); then
+    for pid in "${stop_pids[@]}"; do
+      kill -TERM "$pid" >/dev/null 2>&1 || true
+    done
+    local any_alive=0
+    for _ in $(seq 1 24); do
+      any_alive=0
+      for pid in "${stop_pids[@]}"; do
+        if is_pid_alive "$pid"; then
+          any_alive=1
+          break
+        fi
+      done
+      if (( any_alive == 0 )); then
         break
       fi
       sleep 0.25
     done
+    any_alive=0
+    for pid in "${stop_pids[@]}"; do
+      if is_pid_alive "$pid"; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
+        any_alive=1
+      fi
+    done
+    if (( any_alive != 0 )); then
+      for _ in $(seq 1 8); do
+        any_alive=0
+        for pid in "${stop_pids[@]}"; do
+          if is_pid_alive "$pid"; then
+            any_alive=1
+            break
+          fi
+        done
+        if (( any_alive == 0 )); then
+          break
+        fi
+        sleep 0.25
+      done
+    fi
   fi
   if [[ -n "$tor_pid" ]]; then
-    if is_pid_alive "$tor_pid"; then
-      kill -TERM "$tor_pid" >/dev/null 2>&1 || true
-    fi
     wait "$tor_pid" >/dev/null 2>&1 || true
   fi
 }
 
 shutdown() {
-  trap '' SIGTERM SIGINT
+  trap '' SIGTERM SIGINT SIGHUP
   echo "Stopping Tormail services..."
   stop_services
   exit 0
@@ -221,12 +283,12 @@ shutdown() {
 
 cleanup() {
   local rc=$?
-  trap '' SIGTERM SIGINT
+  trap '' SIGTERM SIGINT SIGHUP
   stop_services
   exit "$rc"
 }
 
-trap shutdown SIGTERM SIGINT
+trap shutdown SIGTERM SIGINT SIGHUP
 trap cleanup EXIT
 
 ensure_dir_with_parents "$SECRETS_DIR" root root 0700
@@ -285,22 +347,40 @@ else
   echo "Tor daemon disabled (offline mode); using configured onion domain for local mail testing."
 fi
 
-TORMAIL_SKIP_SYSTEMCTL=true /opt/tormail/scripts/configure-mail.sh
+set +e
+TORMAIL_SKIP_SYSTEMCTL=true /opt/tormail/scripts/configure-mail.sh &
+cfg_pid=$!
+wait "$cfg_pid"
+cfg_rc=$?
+cfg_pid=""
+set -e
+if (( cfg_rc != 0 )); then
+  exit "$cfg_rc"
+fi
 
 # Ensure Maildir base directory is owned by vmail.
 chown vmail:vmail "$VMAIL_DIR"
 chmod 0700 "$VMAIL_DIR"
 
 # Start Dovecot first so Postfix's SASL auth socket exists.
+dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
+if [[ -z "$dovecot_pid" ]] || ! is_pid_alive "$dovecot_pid"; then
+  if [[ -S /var/spool/postfix/private/auth || -L /var/spool/postfix/private/auth ]]; then
+    rm -f -- /var/spool/postfix/private/auth
+  fi
+fi
 dovecot
+dovecot_pid=""
 for _ in $(seq 1 20); do
-  if [[ -S /var/spool/postfix/private/auth ]]; then
+  dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
+  if [[ -S /var/spool/postfix/private/auth && -n "$dovecot_pid" ]] && is_pid_alive "$dovecot_pid"; then
     break
   fi
   sleep 0.25
 done
-if [[ ! -S /var/spool/postfix/private/auth ]]; then
-  echo "Dovecot auth socket not created at /var/spool/postfix/private/auth" >&2
+dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
+if [[ ! -S /var/spool/postfix/private/auth || -z "$dovecot_pid" ]] || ! is_pid_alive "$dovecot_pid"; then
+  echo "Dovecot did not become ready (missing /var/spool/postfix/private/auth or live /run/dovecot/master.pid)" >&2
   exit 1
 fi
 

@@ -65,7 +65,7 @@ jobs:
           test "$(docker inspect -f '{{.State.Health.Status}}' tormail)" = "healthy"
           docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py send --mode direct --tag ci-smoke
           docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag ci-smoke
-          docker compose exec -T tormail sh -c 'openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
+          docker compose exec -T tormail sh -c 'umask 077 && openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
           archive="$(docker compose exec -T tormail /opt/tormail/scripts/backup-encrypted.sh)"
           docker compose exec -T tormail /opt/tormail/scripts/verify-restore.sh --require-message "$archive"
           docker compose exec -T tormail sh -ec '

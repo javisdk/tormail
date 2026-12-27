@@ -74,6 +74,14 @@ if [[ "$VMAIL_DIR" == *%* ]]; then
   echo "Invalid TORMAIL_VMAIL_DIR: must not contain '%'" >&2
   exit 1
 fi
+if [[ -n "${TMPDIR:-}" ]]; then
+  validate_abs_path TMPDIR "$TMPDIR"
+  tmpdir_real="$(realpath -m -- "$TMPDIR")"
+  if [[ -L "$TMPDIR" || "$TMPDIR" != "$tmpdir_real" ]]; then
+    echo "TMPDIR must not be a symlink or traverse symlinked parents; use the canonical path: $TMPDIR" >&2
+    exit 1
+  fi
+fi
 require_bool TORMAIL_SKIP_SYSTEMCTL "$SKIP_SYSTEMCTL"
 
 paths_overlap() {
@@ -154,6 +162,36 @@ for tor_entry in "/var/lib/tor|$var_lib_tor_real" "/run/tor|$run_tor_real"; do
   done
 done
 
+if [[ -n "${TMPDIR:-}" ]]; then
+  backup_dir_for_tmp="${TORMAIL_BACKUP_DIR:-/backup}"
+  if [[ -n "${TORMAIL_BACKUP_DIR:-}" ]]; then
+    validate_abs_path TORMAIL_BACKUP_DIR "$TORMAIL_BACKUP_DIR"
+  fi
+  backup_real_for_tmp="$(realpath -m -- "$backup_dir_for_tmp")"
+  for tmp_forbidden in \
+    "TORMAIL_TOR_DIR|$tor_real" \
+    "TORMAIL_VMAIL_DIR|$vmail_real" \
+    "TORMAIL_SECRETS_DIR|$secrets_real" \
+    "TORMAIL_BACKUP_DIR|$backup_real_for_tmp" \
+    "/var/lib/tor|$var_lib_tor_real" \
+    "/run/tor|$run_tor_real" \
+    "/run/tormail|$(realpath -m -- /run/tormail)" \
+    "/run/dovecot|$(realpath -m -- /run/dovecot)" \
+    "/var/lib/postfix|$(realpath -m -- /var/lib/postfix)" \
+    "/var/lib/dovecot|$(realpath -m -- /var/lib/dovecot)" \
+    "/var/spool|$(realpath -m -- /var/spool)" \
+    "/etc/postfix|$(realpath -m -- /etc/postfix)" \
+    "/etc/dovecot|$(realpath -m -- /etc/dovecot)" \
+    "/etc/tor|$(realpath -m -- /etc/tor)"; do
+    fb_label="${tmp_forbidden%%|*}"
+    fb_path="${tmp_forbidden#*|}"
+    if paths_overlap "$tmpdir_real" "$fb_path"; then
+      echo "TMPDIR ($tmpdir_real) must not overlap $fb_label ($fb_path)" >&2
+      exit 1
+    fi
+  done
+fi
+
 validate_hostname() {
   local host="$1" label
   if [[ -z "$host" \
@@ -209,16 +247,67 @@ assert_no_symlink_path TORMAIL_TOR_DIR "$TOR_DIR" "$tor_real"
 assert_no_symlink_path TORMAIL_SECRETS_DIR "$SECRETS_DIR" "$secrets_real"
 assert_no_symlink_path TORMAIL_VMAIL_DIR "$VMAIL_DIR" "$vmail_real"
 
+read_onion_file() {
+  local file="$1"
+  if [[ -L "$file" || ! -f "$file" || ! -s "$file" ]]; then
+    echo "Invalid or missing onion hostname file: $file" >&2
+    exit 1
+  fi
+  python3 - "$file" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+flags = os.O_RDONLY | os.O_NOFOLLOW
+if hasattr(os, "O_NONBLOCK"):
+    flags |= os.O_NONBLOCK
+try:
+    fd = os.open(sys.argv[1], flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        raise SystemExit("Onion hostname file must not be a symlink")
+    raise
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit("Onion hostname file must be a regular file")
+    if st.st_size > 256:
+        raise SystemExit("Onion hostname file must not exceed 256 bytes")
+except BaseException:
+    os.close(fd)
+    raise
+with os.fdopen(fd, "rb") as fh:
+    raw_bytes = fh.read(257)
+if len(raw_bytes) > 256:
+    raise SystemExit("Onion hostname file must not exceed 256 bytes")
+try:
+    raw = raw_bytes.decode("utf-8")
+except UnicodeDecodeError as exc:
+    raise SystemExit("Onion hostname file must be valid UTF-8") from exc
+if "\x00" in raw or "\r" in raw:
+    raise SystemExit("Onion hostname file must not contain NUL or CR bytes")
+body = raw[:-1] if raw.endswith("\n") else raw
+if "\n" in body or not body or any(ch.isspace() for ch in body):
+    raise SystemExit("Onion hostname file must contain a single hostname without whitespace")
+print(body)
+PY
+}
+
 if [[ -n "${TORMAIL_ONION_DOMAIN:-}" ]]; then
   onion="$TORMAIL_ONION_DOMAIN"
 else
   hostname_file="$TOR_DIR/hostname"
-  if [[ ! -s "$hostname_file" ]]; then
+  if [[ -L "$hostname_file" ]]; then
+    echo "Refusing symlink onion hostname file: $hostname_file" >&2
+    exit 1
+  fi
+  if [[ ! -f "$hostname_file" || ! -s "$hostname_file" ]]; then
     echo "Missing onion hostname file: $hostname_file" >&2
     echo "Start Tor first to generate the v3 onion identity, or set TORMAIL_ONION_DOMAIN for offline testing." >&2
     exit 1
   fi
-  onion="$(tr -d '[:space:]' < "$hostname_file")"
+  onion="$(read_onion_file "$hostname_file")"
 fi
 
 if [[ ! $onion =~ ^[a-z2-7]{56}\.onion$ ]]; then
@@ -258,35 +347,157 @@ ensure_dir_with_parents "$VMAIL_DIR" vmail vmail 0700
 ensure_dir_with_parents "$SECRETS_DIR" root root 0700
 
 validate_secret_file() {
-  local file="$1"
+  local file="$1" mode="${2:-validate}"
   if [[ -L "$file" || ! -f "$file" || ! -s "$file" ]]; then
     echo "Invalid or missing secret file: $file" >&2
     exit 1
   fi
-  python3 - "$file" <<'PY'
+  python3 - "$file" "$mode" <<'PY'
+import errno
+import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
 
 p = Path(sys.argv[1])
-raw_bytes = p.read_bytes()
-if len(raw_bytes) > 1024:
-    raise SystemExit(f"Secret file must not exceed 1024 bytes: {p.name}")
-raw = raw_bytes.decode("utf-8")
-if "\x00" in raw:
-    raise SystemExit(f"Secret file must not contain NUL bytes: {p.name}")
-if "\r" in raw:
-    raise SystemExit(f"Secret file must not contain CR characters: {p.name}")
-body = raw[:-1] if raw.endswith("\n") else raw
-if "\n" in body or not body:
-    raise SystemExit(f"Secret file must contain a single non-empty line: {p.name}")
-if any(ch.isspace() for ch in body):
-    raise SystemExit(f"Secret file must not contain whitespace: {p.name}")
+mode = sys.argv[2]
+if mode not in ("validate", "--hash"):
+    raise SystemExit(f"Unsupported validate_secret_file mode: {mode}")
+flags = os.O_RDONLY | os.O_NOFOLLOW
+if hasattr(os, "O_NONBLOCK"):
+    flags |= os.O_NONBLOCK
+try:
+    fd = os.open(p, flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        raise SystemExit(f"Secret file must not be a symlink: {p.name}")
+    raise
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"Secret file must be a regular file: {p.name}")
+    if st.st_nlink != 1:
+        raise SystemExit(f"Secret file must not have multiple hard links: {p.name}")
+    if st.st_uid != 0:
+        raise SystemExit(f"Secret file must be owned by root (uid 0), got uid {st.st_uid}: {p.name}")
+    if st.st_size > 257:
+        raise SystemExit(f"Secret file must not exceed 256 bytes: {p.name}")
+    with os.fdopen(fd, "rb", closefd=False) as fh:
+        raw_bytes = fh.read(258)
+    if len(raw_bytes) > 257:
+        raise SystemExit(f"Secret file must not exceed 256 bytes: {p.name}")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"Secret file must be valid UTF-8: {p.name}") from exc
+    if "\x00" in raw:
+        raise SystemExit(f"Secret file must not contain NUL bytes: {p.name}")
+    if "\r" in raw:
+        raise SystemExit(f"Secret file must not contain CR characters: {p.name}")
+    body = raw[:-1] if raw.endswith("\n") else raw
+    if len(body.encode("utf-8")) > 256:
+        raise SystemExit(f"Secret file must not exceed 256 bytes: {p.name}")
+    if "\n" in body or not body:
+        raise SystemExit(f"Secret file must contain a single non-empty line: {p.name}")
+    if any(ch.isspace() for ch in body):
+        raise SystemExit(f"Secret file must not contain whitespace: {p.name}")
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in body):
+        raise SystemExit(f"Secret file must contain only printable ASCII characters (0x21-0x7E): {p.name}")
+    if mode == "validate":
+        cur_mode = stat.S_IMODE(st.st_mode)
+        target_mode = 0o400 if (cur_mode & 0o200) == 0 else 0o600
+        if cur_mode not in (0o600, 0o400) or st.st_gid != 0:
+            print(
+                f"Warning: secret file {p.name} has loose mode ({cur_mode:04o}) or non-root gid ({st.st_gid}); "
+                f"hardening to {target_mode:04o} (0:0)",
+                file=sys.stderr,
+            )
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, target_mode)
+finally:
+    os.close(fd)
+if mode == "--hash":
+    proc = subprocess.run(
+        ["openssl", "passwd", "-6", "-stdin"],
+        input=(body + "\n").encode("ascii"),
+        capture_output=True,
+        check=True,
+    )
+    hashed = proc.stdout.decode("ascii").rstrip("\r\n")
+    if not hashed:
+        raise SystemExit(f"Failed to generate password hash for {p.name}")
+    print(hashed)
 PY
 }
 
 active_tmp=""
 probe_dir=""
-trap 'if [[ -n "$active_tmp" ]]; then rm -f -- "$active_tmp"; fi; if [[ -n "$probe_dir" ]]; then rm -rf -- "$probe_dir"; fi' EXIT
+active_pid=""
+
+is_pid_alive() {
+  local pid="$1" stat_line="" state=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  if [[ ! -e "/proc/self" ]]; then
+    return 0
+  fi
+  stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
+  stat_line="${stat_line##*) }"
+  state="${stat_line%% *}"
+  [[ -n "$state" && "$state" != "Z" && "$state" != "X" && "$state" != "x" ]]
+}
+
+cleanup() {
+  trap '' TERM INT HUP
+  if [[ -n "$active_tmp" ]]; then
+    rm -f -- "$active_tmp"
+    active_tmp=""
+  fi
+  if [[ -n "$probe_dir" ]]; then
+    rm -rf -- "$probe_dir"
+    probe_dir=""
+  fi
+}
+
+on_signal() {
+  local code="$1" i
+  trap - EXIT
+  trap '' TERM INT HUP
+  if [[ -n "$active_pid" ]]; then
+    kill -TERM "$active_pid" 2>/dev/null || true
+    for (( i=0; i<30; i++ )); do
+      if ! is_pid_alive "$active_pid"; then
+        break
+      fi
+      sleep 0.1
+    done
+    if is_pid_alive "$active_pid"; then
+      kill -KILL "$active_pid" 2>/dev/null || true
+    fi
+    wait "$active_pid" 2>/dev/null || true
+    active_pid=""
+  fi
+  cleanup
+  exit "$code"
+}
+
+trap cleanup EXIT
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
+
+run_tracked() {
+  local rc=0
+  set +e
+  "$@" &
+  active_pid=$!
+  wait "$active_pid"
+  rc=$?
+  active_pid=""
+  set -e
+  return "$rc"
+}
 
 begin_atomic_file() {
   local target="$1"
@@ -324,15 +535,17 @@ for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
     commit_atomic_file "$secret_file" 0600 root:root
   else
     validate_secret_file "$secret_file"
-    chown root:root -- "$secret_file"
-    chmod 0600 "$secret_file"
   fi
 done
 
 # Build Dovecot passwd-file with SHA512-CRYPT hashes only (no plaintext stored there).
 begin_atomic_file /etc/dovecot/mail-accounts
 for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
-  hash="$(openssl passwd -6 -stdin < "$SECRETS_DIR/$account")"
+  hash="$(validate_secret_file "$SECRETS_DIR/$account" --hash)"
+  if [[ -z "$hash" ]]; then
+    echo "Failed to generate password hash for $account" >&2
+    exit 1
+  fi
   printf '%s@%s:{SHA512-CRYPT}%s\n' "$account" "$onion" "$hash"
 done > "$active_tmp"
 commit_atomic_file /etc/dovecot/mail-accounts 0640 root:dovecot
@@ -345,7 +558,11 @@ for cfg in /etc/dovecot/dovecot.conf /etc/postfix/main.cf /etc/postfix/master.cf
     exit 1
   fi
   if [[ -f "$cfg" && ! -L "$cfg" && ! -e "$dist" && ! -L "$dist" ]]; then
-    cp -a "$cfg" "$dist"
+    begin_atomic_file "$dist"
+    cp -a -- "$cfg" "$active_tmp"
+    mv -nT -- "$active_tmp" "$dist"
+    rm -f -- "$active_tmp"
+    active_tmp=""
   fi
 done
 
@@ -462,7 +679,7 @@ begin_atomic_file /etc/postfix/sender_access
 printf '<>\tREJECT Null sender not allowed\n' > "$active_tmp"
 commit_atomic_file /etc/postfix/sender_access 0644
 
-postmap "${db_type}:/etc/postfix/virtual_mailboxes" "${db_type}:/etc/postfix/sender_logins" "${db_type}:/etc/postfix/sender_access"
+run_tracked postmap "${db_type}:/etc/postfix/virtual_mailboxes" "${db_type}:/etc/postfix/sender_logins" "${db_type}:/etc/postfix/sender_access"
 
 # Disable port 25 (smtp/inet) and implicit TLS submission services if present,
 # and enable authenticated submission on port 587.
@@ -474,8 +691,8 @@ done
 postconf -M 'submission/inet=submission inet n - n - - smtpd'
 
 # Validate configurations before starting/restarting services.
-postfix check
-doveconf -n >/dev/null
+run_tracked postfix check
+run_tracked doveconf -n >/dev/null
 
 # Write non-secret metadata for diagnostics and scripts.
 begin_atomic_file "$SECRETS_DIR/active-onion"
@@ -484,8 +701,8 @@ commit_atomic_file "$SECRETS_DIR/active-onion" 0600
 
 if [[ "$SKIP_SYSTEMCTL" != "true" ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   systemctl unmask --runtime postfix.service postfix@-.service dovecot.service 2>/dev/null || true
-  systemctl enable postfix.service dovecot.service
-  systemctl restart dovecot.service postfix.service
+  run_tracked systemctl enable postfix.service dovecot.service
+  run_tracked systemctl restart dovecot.service postfix.service
 fi
 
 echo "Mail configuration complete (2 accounts provisioned; active onion stored in $SECRETS_DIR/active-onion)"

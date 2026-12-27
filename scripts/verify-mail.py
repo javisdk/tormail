@@ -69,15 +69,15 @@ def load_password(path: Path) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Password file must be a regular file: {path.name}")
-        if st.st_size > 1024:
-            raise ValueError(f"Password file must not exceed 1024 bytes: {path.name}")
+        if st.st_size > 257:
+            raise ValueError(f"Password file must not exceed 256 bytes: {path.name}")
     except BaseException:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as fh:
-        raw_bytes = fh.read(1025)
-    if len(raw_bytes) > 1024:
-        raise ValueError(f"Password file must not exceed 1024 bytes: {path.name}")
+        raw_bytes = fh.read(258)
+    if len(raw_bytes) > 257:
+        raise ValueError(f"Password file must not exceed 256 bytes: {path.name}")
     try:
         raw = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -87,10 +87,14 @@ def load_password(path: Path) -> str:
     if "\r" in raw:
         raise ValueError(f"Password file must not contain CR characters: {path.name}")
     body = raw[:-1] if raw.endswith("\n") else raw
+    if len(body.encode("utf-8")) > 256:
+        raise ValueError(f"Password file must not exceed 256 bytes: {path.name}")
     if "\n" in body or not body:
         raise ValueError(f"Password file must contain a single non-empty line: {path.name}")
     if any(ch.isspace() for ch in body):
         raise ValueError(f"Password file must not contain whitespace: {path.name}")
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in body):
+        raise ValueError(f"Password file must contain only printable ASCII characters (0x21-0x7E): {path.name}")
     return body
 
 
@@ -209,10 +213,47 @@ def extract_fetched_subject(msg_data: object) -> str | None:
     return extract_subject_header(bytes(msg_data[0][1]))
 
 
-def load_onion(onion_file: Path, env_onion: str | None) -> str:
+def load_onion(onion_file: Path, env_onion: str | None, source_label: str = "TORMAIL_ONION_DOMAIN") -> str:
     if env_onion:
+        if "\x00" in env_onion or any(ch.isspace() for ch in env_onion):
+            raise ValueError(f"{source_label} must not contain whitespace or NUL bytes")
         return validate_onion(env_onion)
-    return validate_onion(onion_file.read_text(encoding="utf-8"))
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(onion_file, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Onion hostname file must not be a symlink: {onion_file.name}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Onion hostname file must be a regular file: {onion_file.name}")
+        if st.st_size > 256:
+            raise ValueError(f"Onion hostname file must not exceed 256 bytes: {onion_file.name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        raw_bytes = fh.read(257)
+    if len(raw_bytes) > 256:
+        raise ValueError(f"Onion hostname file must not exceed 256 bytes: {onion_file.name}")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Onion hostname file must be valid UTF-8: {onion_file.name}") from exc
+    if "\x00" in raw:
+        raise ValueError(f"Onion hostname file must not contain NUL bytes: {onion_file.name}")
+    if "\r" in raw:
+        raise ValueError(f"Onion hostname file must not contain CR characters: {onion_file.name}")
+    body = raw[:-1] if raw.endswith("\n") else raw
+    if "\n" in body or not body:
+        raise ValueError(f"Onion hostname file must contain a single non-empty line: {onion_file.name}")
+    if any(ch.isspace() for ch in body):
+        raise ValueError(f"Onion hostname file must not contain whitespace: {onion_file.name}")
+    return validate_onion(body)
 
 
 @contextmanager
@@ -261,7 +302,15 @@ def run_verification(args: argparse.Namespace) -> None:
 
     secrets_dir = Path(args.secrets_dir)
     onion_file = Path(args.onion_file)
-    onion = load_onion(onion_file, args.onion_domain or os.environ.get("TORMAIL_ONION_DOMAIN"))
+    if args.onion_domain is not None:
+        onion_source = "--onion-domain"
+        env_onion: str | None = args.onion_domain
+        if not env_onion:
+            raise ValueError("--onion-domain must not be empty")
+    else:
+        onion_source = "TORMAIL_ONION_DOMAIN"
+        env_onion = os.environ.get("TORMAIL_ONION_DOMAIN")
+    onion = load_onion(onion_file, env_onion, onion_source)
     account_a = validate_account(args.account_a)
     account_b = validate_account(args.account_b)
     if account_a == account_b:

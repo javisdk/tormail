@@ -145,7 +145,7 @@ docker compose exec -T tormail sh -ec '
   ss -H -ltn "sport = :25 or sport = :143 or sport = :587 or sport = :9050"
   python3 /opt/tormail/scripts/verify-mail.py send --mode direct --tag smoke1
   python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag smoke1
-  test -s /var/lib/tormail-secrets/backup-passphrase || (openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase)
+  test -s /var/lib/tormail-secrets/backup-passphrase || (umask 077 && openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase)
   archive="$(/opt/tormail/scripts/backup-encrypted.sh)"
   /opt/tormail/scripts/verify-restore.sh --require-message "$archive"
 '
@@ -173,8 +173,9 @@ Copy `.env.example` to `.env` before running Docker Compose.
 | `TORMAIL_SECRETS_DIR` | `/var/lib/tormail-secrets` | Private (`0700`) generated account passwords |
 | `TORMAIL_VMAIL_DIR` | `/var/vmail` | Maildir storage root |
 | `TORMAIL_BACKUP_DIR` | `/backup` | Backup destination |
-| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `${TORMAIL_SECRETS_DIR}/backup-passphrase` | Path to passphrase file (owned by `root` / `uid 0`, mode `0600` or `0400`, max `1024` bytes) for symmetric GPG backups |
+| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `${TORMAIL_SECRETS_DIR}/backup-passphrase` | Path to passphrase file (regular, `st_nlink == 1`, owned by `root` / `uid 0`, mode `0600` or `0400`, single valid UTF-8 LF line, no C0/DEL/C1 control chars or whitespace-only, max `1024` bytes) for symmetric GPG backups |
 | `TORMAIL_REQUIRE_BACKUP_MOUNT` | `false` (Docker) / `true` (script default) | Require `/backup` to be a mount point |
+| `TMPDIR` | `/tmp` (when unset) | Optional temporary directory override; when set, must be a canonical absolute path without trailing slashes or symlinked parents (`backup-encrypted.sh`, `verify-restore.sh`, `configure-mail.sh`) |
 
 Never commit `.env`, generated passwords, Tor keys (`hs_ed25519_*`), or backup archives.
 
@@ -208,7 +209,7 @@ Executed on Linux with Docker Engine, Docker Compose v2, and Python 3.12 (`debia
 | SVG button XML | `python3` (`xml.etree.ElementTree.parse`) | Passed (`5/5` SVGs valid XML) |
 | Shell syntax | `bash -n scripts/*.sh docker/*.sh` | Passed |
 | Python syntax | `python3 -m py_compile scripts/verify-mail.py tests/test_verify_mail.py` | Passed |
-| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`29/29` tests) |
+| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`50/50` tests) |
 | Compose validation | `docker compose config -q` | Passed |
 | Docker image build | `docker compose build` | Passed |
 | Health check & port isolation | `healthcheck.sh` + `ss -H -ltn ...` | `healthy`; only `127.0.0.1:143`, `127.0.0.1:587` (and `127.0.0.1:9050` with Tor enabled); port `25` closed |
@@ -231,7 +232,7 @@ scripts/configure-mail.sh   Idempotent Postfix 3.10 + Dovecot 2.4 setup
 scripts/verify-mail.py      Stdlib SMTP/IMAP policy and delivery verifier
 scripts/backup-encrypted.sh Symmetric AES-256 GPG backup creator
 scripts/verify-restore.sh   Isolated non-destructive restore verifier
-tests/test_verify_mail.py   Unit tests for verify-mail.py helpers
+tests/test_verify_mail.py   Unit and shell/security regression tests
 docs/                       Architecture, backup, and client setup guides
 ```
 

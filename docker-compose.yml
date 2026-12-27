@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: tormail
     restart: unless-stopped
+    stop_grace_period: 20s
     env_file:
       - path: .env
         required: false
