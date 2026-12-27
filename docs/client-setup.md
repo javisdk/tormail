@@ -28,4 +28,4 @@ Thunderbird warns when connection security is set to `None`. In this design, Tor
 
 ## Verification Note
 
-In the original lab test session, sending from a PC command-line SMTP client over Tor to K-9 Mail and replying from K-9 Mail back to Thunderbird were both verified. Sending directly by clicking "Send" inside Thunderbird's compose window was not yet separately documented.
+End-to-end SMTP submission (`587`) and IMAP retrieval (`143`) are verified automatically over both direct loopback and live Tor SOCKS5 via `scripts/verify-mail.py`. Manual interoperability has been validated with K-9 Mail over Orbot and Thunderbird reading over local Tor SOCKS5; sending directly from Thunderbird's compose dialog has not yet been recorded as a separate automated check.

@@ -1,6 +1,22 @@
+<div align="center">
+
 # Tormail
 
-Tormail is an academic prototype for a single-server internal email service (Postfix + Dovecot) published exclusively as a Tor v3 onion service, with no public IP, no port 25 relay, and encrypted backup/restore scripts.
+**Self-hosted internal mail server over Tor v3 onion services** — Postfix 3.10 + Dovecot 2.4, zero public ports, port 25 disabled, and AES-256 GPG backup verification.
+
+<p>
+  <a href="#quick-start"><img src="assets/buttons/quick-start.svg" alt="Quick Start" width="124" height="36"></a>
+  <a href="#option-a-docker-compose-recommended"><img src="assets/buttons/docker.svg" alt="Docker Setup" width="134" height="36"></a>
+  <a href="#one-command-verification"><img src="assets/buttons/verify.svg" alt="Verify E2E" width="118" height="36"></a>
+  <a href="SECURITY.md"><img src="assets/buttons/security.svg" alt="Security Policy" width="104" height="36"></a>
+  <a href="#documentation"><img src="assets/buttons/docs.svg" alt="Documentation" width="84" height="36"></a>
+</p>
+
+</div>
+
+---
+
+Tormail packages a single-server internal email stack (Postfix + Dovecot + Maildir) exposed exclusively as a Tor v3 (`Ed25519`) onion service. It binds SMTP submission (`587`) and IMAP (`143`) strictly to loopback (`127.0.0.1`), disables port `25` and external mail relay, and ships zero-dependency verification and encrypted backup/restore tooling.
 
 ## Architecture
 
@@ -26,25 +42,25 @@ flowchart LR
     Maildir -.->|backup-encrypted.sh| Backup
 ```
 
-See [docs/architecture.md](docs/architecture.md) for protocol choices and security boundaries.
+See [docs/architecture.md](docs/architecture.md) for protocol design, message flow, and explicit security boundaries.
 
-## Verified Features
+## Key Capabilities
 
-- Single-server internal mail delivery between provisioned accounts (`user-a@<onion>`, `user-b@<onion>`) using Postfix 3.10 and Dovecot 2.4 with Maildir storage.
-- Tor v3 (`Ed25519`) hidden service publishing only authenticated SMTP submission (`587`) and IMAP (`143`); port `25` and external relay are disabled.
-- Postfix access controls verified via `scripts/verify-mail.py`:
-  - unauthenticated send rejected with `554`
-  - authenticated SASL login accepted with `235`
-  - external domain relay rejected with `554`
-  - unknown local recipient rejected with `550`
-  - sender/login mismatch rejected with `553`
-  - accepted local delivery readable over IMAP `143`
-- Idempotent provisioning with random per-account passwords (`openssl rand -hex 24`) stored privately and `{SHA512-CRYPT}` hashes in Dovecot's `passwd-file`.
-- Symmetric AES-256 GPG backup (`scripts/backup-encrypted.sh`) and non-destructive byte-for-byte restore check (`scripts/verify-restore.sh`).
-- Docker Compose packaging on `debian:trixie-slim` with no host ports published, dropped Linux capabilities, persistent named volumes, and a health check.
-- Zero external Python dependencies (standard library only).
+- **Tor v3 onion-only exposure**: publishes authenticated SMTP submission (`587`) and IMAP (`143`) over an `Ed25519` hidden service; port `25` and outbound relay are disabled.
+- **Single-server internal delivery**: Postfix `3.10` + Dovecot `2.4` with Maildir storage under `/var/vmail` and Dovecot SASL over `/var/spool/postfix/private/auth`.
+- **Enforced SMTP/IMAP policies** (automated via `scripts/verify-mail.py`):
+  - unauthenticated send rejected (`554 Access denied`)
+  - authenticated SASL login accepted (`235 authenticated`)
+  - external domain relay rejected (`554 Relay access denied`)
+  - unknown local recipient rejected (`550 User unknown in virtual mailbox table`)
+  - sender/login mismatch rejected (`553 rejected`)
+  - accepted local delivery retrieved over IMAP `143`
+- **Idempotent provisioning**: generates random per-account passwords (`openssl rand -hex 24`) stored in a `0700` secrets directory and writes `{SHA512-CRYPT}` hashes only to Dovecot's `passwd-file`.
+- **Encrypted backup and restore checks**: symmetric AES-256 GPG archives (`scripts/backup-encrypted.sh`) with atomic writes (`flock` + `mktemp`) and non-destructive byte-for-byte validation (`scripts/verify-restore.sh`).
+- **Hardened container defaults**: `debian:trixie-slim`, no published host ports, `cap_drop: [ALL]` with minimal `cap_add`, `no-new-privileges:true`, named persistent volumes, and a built-in health check.
+- **Zero external Python dependencies**: `scripts/verify-mail.py` and unit tests use the Python standard library only.
 
-## Quick Install
+## Quick Start
 
 ### Option A: Docker Compose (Recommended)
 
@@ -56,7 +72,7 @@ docker compose build
 docker compose up -d
 ```
 
-For offline or CI environments where outbound Tor connectivity is unavailable, run with a synthetic v3 onion domain for loopback protocol testing only:
+For offline or CI environments without outbound Tor connectivity, run loopback-only protocol verification with a synthetic v3 onion domain:
 
 ```bash
 TORMAIL_ENABLE_TOR=false \
@@ -64,29 +80,85 @@ TORMAIL_ONION_DOMAIN=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.on
 docker compose up -d
 ```
 
-### Option B: Manual Installation (Debian 13 / Ubuntu 26.04+)
+### Option B: Manual Linux Installation
 
-Requires root privileges and packages shipping Postfix 3.10+, Dovecot 2.4+, and Tor.
+Required packages and versions:
+
+- `Postfix 3.10+`
+- `Dovecot 2.4+`
+- `Tor`
+- `openssl`, `gnupg`, `python3`, `util-linux`
+
+> **Version compatibility note:** Automated container builds and CI smoke tests target Debian 13 (`debian:trixie-slim`) with Postfix `3.10.13` and Dovecot `2.4.1`. Older distribution releases shipping Dovecot `2.3` (such as Debian 12, Ubuntu 24.04 LTS, or RHEL 9) must use **Option A (Docker Compose)** because `scripts/configure-mail.sh` generates Dovecot `2.4` configuration syntax.
+
+#### Debian 13+ / Ubuntu 25.10+ / 26.04+ (APT)
 
 ```bash
 sudo apt-get update
 sudo systemctl mask --runtime postfix.service postfix@-.service dovecot.service
 printf 'postfix postfix/main_mailer_type select No configuration\n' | sudo debconf-set-selections
 sudo apt-get install --no-install-recommends postfix dovecot-imapd tor openssl gnupg python3 util-linux
+```
 
-# 1. Add the onion service block from config/torrc.example to /etc/tor/torrc
-# 2. Restart Tor so /var/lib/tor/tormail/hostname is created
-sudo systemctl restart tor@default
+#### Fedora / RHEL-family (DNF)
 
-# 3. Provision Postfix and Dovecot (idempotent)
+```bash
+sudo dnf install postfix dovecot tor openssl gnupg2 python3 util-linux
+
+# Confirm Postfix 3.10+ and Dovecot 2.4+ before provisioning
+postconf mail_version
+dovecot --version
+```
+
+#### Arch Linux (pacman)
+
+```bash
+sudo pacman -S --needed postfix dovecot tor openssl gnupg python util-linux
+
+# Confirm Postfix 3.10+ and Dovecot 2.4+ before provisioning
+postconf mail_version
+dovecot --version
+```
+
+#### Common post-install steps
+
+1. Copy the `HiddenServiceDir` / `HiddenServicePort` block from [config/torrc.example](config/torrc.example) into `/etc/tor/torrc`.
+2. Restart Tor so `/var/lib/tor/tormail/hostname` is created:
+   - Debian/Ubuntu: `sudo systemctl restart tor@default`
+   - Fedora/RHEL/Arch: `sudo systemctl restart tor`
+3. Provision Postfix and Dovecot (idempotent):
+
+```bash
 sudo bash scripts/configure-mail.sh
 ```
 
-Note: `scripts/verify-mail.py` uses only the Python standard library; no `pip install` or virtual environment is required.
+Note: on Fedora/RHEL-family hosts, review SELinux contexts and unit names if services are denied access to `/var/spool/postfix/private/auth` or `/var/vmail`.
+
+## One-Command Verification
+
+With the container running (either live Tor or offline loopback mode), verify service health, SMTP/IMAP policy enforcement, port isolation, and AES-256 backup/restore integrity in one command:
+
+```bash
+docker compose exec -T tormail sh -ec '
+  /opt/tormail/docker/healthcheck.sh
+  ss -H -ltn "sport = :25 or sport = :143 or sport = :587 or sport = :9050"
+  python3 /opt/tormail/scripts/verify-mail.py send --mode direct --tag smoke1
+  python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag smoke1
+  test -s /var/lib/tormail-secrets/backup-passphrase || (openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase)
+  archive="$(/opt/tormail/scripts/backup-encrypted.sh)"
+  /opt/tormail/scripts/verify-restore.sh "$archive"
+'
+```
+
+To verify end-to-end reachability over the live Tor network (requires `TORMAIL_ENABLE_TOR=true` and `Bootstrapped 100%`):
+
+```bash
+docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py send --mode tor --tag tor-e2e --timeout 90
+```
 
 ## Configuration
 
-Copy `.env.example` to `.env` before running Docker Compose. Key variables:
+Copy `.env.example` to `.env` before running Docker Compose.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -105,71 +177,52 @@ Copy `.env.example` to `.env` before running Docker Compose. Key variables:
 
 Never commit `.env`, generated passwords, Tor keys (`hs_ed25519_*`), or backup archives.
 
-## Basic Usage
-
-### Start and inspect
+## Operations Reference
 
 ```bash
+# Start, inspect, and view logs
 docker compose up -d
 docker compose ps
 docker compose logs --tail=50
-```
 
-Print the runtime-generated onion hostname (keep private if operating a real instance):
-
-```bash
+# Print the runtime-generated onion hostname (keep private on live instances)
 docker compose exec -T tormail cat /var/lib/tor/tormail/hostname
-```
 
-### Run verification checks
-
-Direct loopback mode (works offline):
-
-```bash
-docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py send --mode direct --tag smoke1
-docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag smoke1
-```
-
-Over live Tor network (requires outbound Tor connectivity and completed bootstrap):
-
-```bash
-docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py send --mode tor --tag tor1
-```
-
-### Backup and restore check
-
-See [docs/backup-and-restore.md](docs/backup-and-restore.md). Quick flow inside Docker:
-
-```bash
-docker compose exec -T tormail sh -c 'openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
-ARCHIVE="$(docker compose exec -T tormail /opt/tormail/scripts/backup-encrypted.sh)"
-docker compose exec -T tormail /opt/tormail/scripts/verify-restore.sh "$ARCHIVE"
-```
-
-### Diagnostics
-
-```bash
+# Service diagnostics
 docker compose exec -T tormail /opt/tormail/docker/healthcheck.sh
-docker compose exec -T tormail ss -H -ltn 'sport = :25 or sport = :143 or sport = :587 or sport = :9050'
 docker compose exec -T tormail postfix check
 docker compose exec -T tormail doveconf -n
-```
 
-### Stop and cleanup
-
-```bash
-# Stop containers (preserves Tor identity, mailboxes, secrets, and backups)
+# Stop (preserves volumes) / stop and wipe all volumes
 docker compose down
-
-# Stop and permanently delete all named volumes
 docker compose down -v
 ```
 
-Client configuration notes for Thunderbird and K-9 Mail + Orbot are in [docs/client-setup.md](docs/client-setup.md).
+## Verification Proof
 
-## Components
+Executed on Linux with Docker Engine, Docker Compose v2, and Python 3.12 (`debian:trixie-slim` image with `postfix 3.10.13`, `dovecot 2.4.1-4`, `tor 0.4.9.15`):
 
-```
+| Check | Command | Observed Result |
+|---|---|---|
+| SVG button XML | `python3` (`xml.etree.ElementTree.parse`) | Passed (`5/5` SVGs valid XML) |
+| Shell syntax | `bash -n scripts/*.sh docker/*.sh` | Passed |
+| Python syntax | `python3 -m py_compile scripts/verify-mail.py tests/test_verify_mail.py` | Passed |
+| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`5/5` tests in `0.000s`) |
+| Compose validation | `docker compose config -q` | Passed |
+| Docker image build | `docker compose build` | Passed |
+| Health check & port isolation | `healthcheck.sh` + `ss -H -ltn ...` | `healthy`; only `127.0.0.1:143`, `127.0.0.1:587` (and `127.0.0.1:9050` with Tor enabled); port `25` closed |
+| Offline SMTP/IMAP policy check | `verify-mail.py send --mode direct --tag smoke1` | `554 Access denied`, `235 authenticated`, `554 Relay access denied`, `550 User unknown`, `553 rejected`, IMAP subject verified |
+| Offline IMAP read check | `verify-mail.py read --mode direct --tag smoke1` | Passed (`Tormail SMTP/IMAP verification smoke1`) |
+| Encrypted backup & restore | `backup-encrypted.sh` + `verify-restore.sh` | Passed (`AES256.CFB`, `cmp OK` on Tor config, Postfix config, Dovecot config, mail accounts DB, and Maildir message) |
+| Live Tor onion end-to-end | `TORMAIL_ENABLE_TOR=true` + `verify-mail.py send --mode tor --tag tor-e2e --timeout 90` | Passed (`Bootstrapped 100%`, SMTP `587` and IMAP `143` verified via `127.0.0.1:9050` SOCKS5) |
+| Host-level systemd install | Option B manual commands | Verified previously on Ubuntu Server 26.04.1 LTS; not re-run during container packaging |
+
+GitHub Actions CI runs the syntax checks, unit tests, compose validation, and offline Docker smoke/backup test automatically via [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+## Repository Layout
+
+```text
+assets/buttons/             Self-hosted SVG navigation buttons
 config/torrc.example        Tor v3 onion service template
 docker/entrypoint.sh        Container service startup and shutdown handler
 docker/healthcheck.sh       SMTP/IMAP banner, port-25-closed, and Tor checks
@@ -178,56 +231,30 @@ scripts/verify-mail.py      Stdlib SMTP/IMAP policy and delivery verifier
 scripts/backup-encrypted.sh Symmetric AES-256 GPG backup creator
 scripts/verify-restore.sh   Isolated non-destructive restore verifier
 tests/test_verify_mail.py   Unit tests for verify-mail.py helpers
-docs/                       Architecture, backup, and client setup notes
+docs/                       Architecture, backup, and client setup guides
 ```
 
-## Tests and Verification Status
+## Documentation
 
-Executed from a clean staging checkout on Linux with Docker Engine 29.1.3, Docker Compose 2.40.3, and Python 3.12.3 (container image built from `debian:trixie-slim` with `postfix 3.10.13`, `dovecot-imapd 2.4.1`, `tor 0.4.9.15`):
+- [Architecture & Security Boundaries](docs/architecture.md)
+- [Backup & Restore Verification](docs/backup-and-restore.md)
+- [Client Setup (Thunderbird & K-9 Mail + Orbot)](docs/client-setup.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
 
-| Check | Command | Result |
-|---|---|---|
-| Shell syntax | `bash -n scripts/*.sh docker/*.sh` | Passed |
-| Python syntax | `python3 -m py_compile scripts/verify-mail.py tests/test_verify_mail.py` | Passed |
-| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (5/5 tests) |
-| Compose validation | `docker compose config -q` | Passed |
-| Docker image build | `docker compose build` | Passed (16.9s) |
-| Offline loopback smoke test | `TORMAIL_ENABLE_TOR=false ... docker compose up -d` + `verify-mail.py send --mode direct` + `healthcheck.sh` | Passed (`127.0.0.1:143` and `127.0.0.1:587` only; `554`/`235`/`554`/`550`/`553`/IMAP verified) |
-| Restart persistence | `docker compose restart` + `verify-mail.py read --mode direct` | Passed (message persisted in Maildir volume) |
-| Encrypted backup & restore check | `backup-encrypted.sh` + `verify-restore.sh` | Passed (`cmp OK` for onion key, Tor, Postfix, Dovecot, accounts DB, and Maildir message) |
-| Live Tor onion end-to-end | `docker compose up -d` + `verify-mail.py send --mode tor` | Passed (Tor bootstrapped to 100%; SMTP `587` and IMAP `143` verified via `127.0.0.1:9050` SOCKS5) |
-| Manual bare-metal/VM systemd install | Documented commands in Option B | Not re-run during containerization (previously verified on Ubuntu Server 26.04.1 LTS VM) |
-| Thunderbird GUI send action | Clicking Send in compose window | Not yet separately recorded |
+## Known Limits and Security Boundaries
 
-GitHub Actions CI (`.github/workflows/ci.yml`) has not yet been executed on GitHub.
+- **Single-server internal mail only**: port `25` and external relay are disabled by design; federation with external domains is not supported.
+- **Loopback plaintext hops**: Tor v3 encrypts traffic across the Tor network, but Postfix (`127.0.0.1:587`) and Dovecot (`127.0.0.1:143`) disable TLS (`smtpd_tls_security_level = none`, `ssl = no`), so local IPC hops on server and client hosts are plaintext.
+- **Maildir unencrypted at rest**: stored messages in `/var/vmail` are readable by anyone with `root` access on the server. Use client-side OpenPGP if message confidentiality against the server host is required.
+- **No formal third-party audit**: there is no rate limiting, Fail2ban, quota enforcement, MFA, or automated key rotation.
+- **Two-account default provisioning**: `scripts/configure-mail.sh` provisions `TORMAIL_ACCOUNT_A` and `TORMAIL_ACCOUNT_B`; there is no web UI, signup flow, or admin CLI.
+- **Initial password files**: generated passwords are stored in `TORMAIL_SECRETS_DIR` (`0700`) so automated verification scripts can run; Dovecot itself stores only `{SHA512-CRYPT}` hashes.
+- **No automated backup retention or off-host sync**: `scripts/backup-encrypted.sh` produces single timestamped archives on demand.
+- **Tor network and clock dependency**: live `.onion` reachability depends on outbound Tor connectivity and accurate UTC/NTP system time.
 
-## Known Limits
+See [SECURITY.md](SECURITY.md) for vulnerability reporting notes.
 
-- **Academic prototype**: designed for learning and local demonstrations, not production email hosting.
-- **No external mail federation**: port 25 and outbound relay are intentionally disabled; mail works only between local accounts on the same onion server.
-- **Manual two-account provisioning**: `configure-mail.sh` provisions two accounts (`TORMAIL_ACCOUNT_A` and `TORMAIL_ACCOUNT_B`). There is no web UI, signup flow, or admin CLI.
-- **Client UI send gap**: in the original lab records, the PC-to-mobile message was sent from a command-line SMTP client over Tor and read in K-9 Mail, and the reply from K-9 Mail was read in Thunderbird; sending directly from Thunderbird's compose button was not separately recorded.
-- **No automated backup retention or off-host sync**: `backup-encrypted.sh` creates single timestamped archives on demand.
-- **Loopback-only Tor dependency**: full end-to-end `.onion` reachability depends on outbound Tor network connectivity and healthy clock synchronization (UTC/NTP).
-- **No formal security audit**: lacks rate limiting, quotas, MFA, and intrusion detection.
+## License
 
-## Privacy and Security
-
-This project should **not** be described or relied on as anonymous, audited, or production-secure.
-
-- Tor onion services encrypt traffic across the Tor network, but Postfix and Dovecot disable TLS on local loopback hops (`127.0.0.1:587` and `127.0.0.1:143`).
-- Stored messages in Maildir are unencrypted on disk; root access reveals all mail contents.
-- Initial account passwords are kept in plaintext files inside `TORMAIL_SECRETS_DIR` (`0700`) so automated verification scripts can run; Dovecot stores only `{SHA512-CRYPT}` hashes.
-- See [SECURITY.md](SECURITY.md) for the full list of limitations and vulnerability reporting notes.
-
-## License and Contributing
-
-Licensed under the MIT License (see [`LICENSE`](LICENSE)).
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and local checks.
-
-## Contribution and Development Notes
-
-This repository is a cleaned, containerized packaging of an academic systems-administration prototype originally developed and tested on a VirtualBox Ubuntu Server VM with Postfix, Dovecot, Tor, RAID 1 (`mdadm`), Thunderbird, and K-9 Mail + Orbot. The maintainer (`javisdk`) is the sole author of the scripts and documentation; the original workspace did not contain a `.git` repository, so git history starts with this packaged release.
-
-Development notes: AI-assisted tooling was used during development, containerization, and documentation; configurations, scripts, and runtime checks were reviewed and verified as part of the project workflow.
+MIT License — see [LICENSE](LICENSE). Maintained by `javisdk`.

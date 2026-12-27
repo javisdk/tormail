@@ -13,6 +13,7 @@ secrets
 tor-data
 vmail
 backups
+assets
 docs
 tests
 *.md

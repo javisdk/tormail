@@ -40,9 +40,20 @@ class VerifyMailHelpersTest(unittest.TestCase):
             verify_mail.build_subject("smoke-2026"),
             f"{verify_mail.DEFAULT_SUBJECT_PREFIX} smoke-2026",
         )
-        for bad_tag in ("", "has space", "bad;cmd", "utf8-á", "a/b"):
+        for bad_tag in ("", "has space", "bad;cmd", "utf8-á", "a/b", "smoke\n", "smoke\r\n"):
             with self.assertRaises(ValueError, msg=f"Should reject {bad_tag!r}"):
                 verify_mail.validate_tag(bad_tag)
+
+    def test_validate_account(self) -> None:
+        for good in ("user-a", "alice.bob", "u_1", "a"):
+            self.assertEqual(verify_mail.validate_account(good), good)
+        for bad in ("", "../secret", "user\n", "user\r\n", "Upper", ".hidden", "a" * 33, "a/b", "user@host"):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                verify_mail.validate_account(bad)
+
+    def test_validate_onion_rejects_embedded_newline(self) -> None:
+        with self.assertRaises(ValueError):
+            verify_mail.validate_onion(f"{SYNTHETIC_ONION}\n{SYNTHETIC_ONION}")
 
     def test_build_socks5_connect_request(self) -> None:
         req = verify_mail.build_socks5_connect_request(SYNTHETIC_ONION, 587)

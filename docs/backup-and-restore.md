@@ -16,7 +16,7 @@ Store a separate copy of the passphrase **outside** the server. Without it, encr
 
 ## Bare-Metal / VM with Dedicated Mount (e.g., RAID 1)
 
-By default `TORMAIL_REQUIRE_BACKUP_MOUNT=true`, so `backup-encrypted.sh` refuses to write unless `/backup` is a mounted filesystem (in the original lab setup, an ext4 RAID 1 array `/dev/md0` built with `mdadm`).
+By default `TORMAIL_REQUIRE_BACKUP_MOUNT=true`, so `backup-encrypted.sh` refuses to write unless `/backup` is a mounted filesystem (for example, an ext4 RAID 1 array `/dev/md0` managed with `mdadm`, or a dedicated backup volume).
 
 ```bash
 sudo /opt/tormail/scripts/backup-encrypted.sh

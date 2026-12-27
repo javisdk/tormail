@@ -31,4 +31,4 @@ Tormail runs three services on a single host (bare-metal/VM or container):
 
 - **Transport encryption**: Provided across the Tor network by the v3 onion service protocol. Postfix and Dovecot do not add TLS on loopback (`smtpd_tls_security_level = none`, `ssl = no`), so local IPC hops on both server and client hosts are plaintext.
 - **At-rest storage**: Maildir files are not encrypted by Tormail. Root access on the server allows reading all messages. Use client-side OpenPGP if message confidentiality against the server operator is required.
-- **Network exposure**: Neither the VM reference deployment nor `docker-compose.yml` publishes ports `143`, `587`, or `25` to the host or public internet.
+- **Network exposure**: Neither a host-level loopback installation nor `docker-compose.yml` publishes ports `143`, `587`, or `25` to the host interface or public internet.

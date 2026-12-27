@@ -2,8 +2,8 @@
 # Configure Postfix (SMTP submission on 127.0.0.1:587) and Dovecot (IMAP on 127.0.0.1:143)
 # for a single-server Tor onion mail instance.
 #
-# Run as root on Debian 13 (Trixie) / Ubuntu 26.04+ with postfix and dovecot-imapd installed
-# (Dovecot 2.4+ configuration syntax).
+# Run as root on Debian 13+, Ubuntu 25.10+/26.04+, Fedora/RHEL-family, or Arch Linux
+# with Postfix 3.10+ and Dovecot 2.4+ installed (uses Dovecot 2.4 configuration syntax).
 set -euo pipefail
 umask 077
 
@@ -22,6 +22,23 @@ validate_account() {
     exit 1
   fi
 }
+
+validate_abs_path() {
+  local label="$1" value="$2"
+  if [[ "$value" != /* || "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *"/../"* || "$value" == */.. ]]; then
+    echo "Invalid absolute path for $label" >&2
+    exit 1
+  fi
+}
+
+validate_abs_path TORMAIL_TOR_DIR "$TOR_DIR"
+validate_abs_path TORMAIL_SECRETS_DIR "$SECRETS_DIR"
+validate_abs_path TORMAIL_VMAIL_DIR "$VMAIL_DIR"
+
+if [[ ! $MAIL_HOSTNAME =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; then
+  echo "Invalid TORMAIL_HOSTNAME: $MAIL_HOSTNAME" >&2
+  exit 1
+fi
 
 validate_account "$ACCOUNT_A"
 validate_account "$ACCOUNT_B"
@@ -137,11 +154,16 @@ recipient_delimiter =
 smtpd_sasl_type = dovecot
 smtpd_sasl_path = private/auth
 smtpd_sasl_auth_enable = yes
+smtpd_sasl_security_options = noanonymous
 smtpd_tls_security_level = none
+smtpd_banner = \$myhostname ESMTP
+smtpd_helo_required = yes
+smtpd_recipient_limit = 10
+message_size_limit = 10485760
 smtpd_relay_restrictions = reject_unauth_destination
 smtpd_recipient_restrictions = reject_unlisted_recipient, permit_sasl_authenticated, reject
 smtpd_sender_login_maps = hash:/etc/postfix/sender_logins
-smtpd_sender_restrictions = reject_authenticated_sender_login_mismatch
+smtpd_sender_restrictions = reject_authenticated_sender_login_mismatch, check_sender_access hash:/etc/postfix/sender_access
 disable_vrfy_command = yes
 EOF
 chmod 0644 /etc/postfix/main.cf
@@ -154,8 +176,10 @@ for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
   printf '%s@%s %s@%s\n' "$account" "$onion" "$account" "$onion"
 done > /etc/postfix/sender_logins
 
-chmod 0644 /etc/postfix/virtual_mailboxes /etc/postfix/sender_logins
-postmap /etc/postfix/virtual_mailboxes /etc/postfix/sender_logins
+printf '<>\tREJECT Null sender not allowed\n' > /etc/postfix/sender_access
+
+chmod 0644 /etc/postfix/virtual_mailboxes /etc/postfix/sender_logins /etc/postfix/sender_access
+postmap /etc/postfix/virtual_mailboxes /etc/postfix/sender_logins /etc/postfix/sender_access
 
 # Disable port 25 (smtp/inet) and enable authenticated submission on port 587.
 if postconf -M smtp/inet 2>/dev/null | grep -q '^smtp'; then

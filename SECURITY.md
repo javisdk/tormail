@@ -1,6 +1,6 @@
 # Security Policy
 
-Tormail is an educational prototype demonstrating a single-server internal mail setup reachable only as a Tor v3 onion service. It has **not** undergone a formal security audit and is **not** intended for production or high-risk operational use.
+Tormail is a self-hosted, single-server internal email stack (Postfix + Dovecot) published exclusively as a Tor v3 onion service. It has **not** undergone a formal third-party security audit and should be operated with a clear understanding of the boundaries listed below.
 
 ## Known Design Limitations
 

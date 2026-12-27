@@ -22,8 +22,9 @@ import socket
 import struct
 import time
 
-ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion$")
-TAG_RE = re.compile(r"^[A-Za-z0-9-]+$")
+ONION_RE = re.compile(r"^[a-z2-7]{56}\.onion\Z")
+TAG_RE = re.compile(r"^[A-Za-z0-9-]+\Z")
+ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}\Z")
 DEFAULT_SUBJECT_PREFIX = "Tormail SMTP/IMAP verification"
 
 
@@ -38,6 +39,12 @@ def validate_tag(tag: str) -> str:
     if not tag or not TAG_RE.match(tag):
         raise ValueError("Tag must contain only ASCII letters, digits, and hyphens")
     return tag
+
+
+def validate_account(account: str) -> str:
+    if not account or not ACCOUNT_RE.match(account):
+        raise ValueError("Invalid account name (expected lowercase ASCII, digits, '.', '_', or '-')")
+    return account
 
 
 def build_subject(tag: str | None = None) -> str:
@@ -102,7 +109,7 @@ class TorSMTP(smtplib.SMTP):
         super().__init__(host, port, timeout=timeout)
 
     def _get_socket(self, host: str, port: int, timeout: float):
-        return connect_socks5(host, port, self._socks_host, self._socks_port, int(timeout))
+        return connect_socks5(host, port, self._socks_host, self._socks_port, max(1, int(timeout)))
 
 
 class TorIMAP4(imaplib.IMAP4):
@@ -148,14 +155,23 @@ def open_imap(args: argparse.Namespace, onion: str) -> imaplib.IMAP4:
 
 
 def run_verification(args: argparse.Namespace) -> None:
+    if args.timeout < 1:
+        raise ValueError("Timeout must be at least 1 second")
+    if not (1 <= args.socks_port <= 65535):
+        raise ValueError(f"SOCKS5 port out of range: {args.socks_port}")
+
     secrets_dir = Path(args.secrets_dir)
     onion_file = Path(args.onion_file)
     onion = load_onion(onion_file, args.onion_domain or os.environ.get("TORMAIL_ONION_DOMAIN"))
+    account_a = validate_account(args.account_a)
+    account_b = validate_account(args.account_b)
 
-    addr_a = f"{args.account_a}@{onion}"
-    addr_b = f"{args.account_b}@{onion}"
-    pass_a = (secrets_dir / args.account_a).read_text(encoding="utf-8").strip()
-    pass_b = (secrets_dir / args.account_b).read_text(encoding="utf-8").strip()
+    addr_a = f"{account_a}@{onion}"
+    addr_b = f"{account_b}@{onion}"
+    pass_a = (secrets_dir / account_a).read_text(encoding="utf-8").strip()
+    pass_b = (secrets_dir / account_b).read_text(encoding="utf-8").strip()
+    if not pass_a or not pass_b:
+        raise ValueError("Account password file must not be empty")
     subject = build_subject(args.tag)
 
     route_label = f"Tor SOCKS5 ({args.socks_host}:{args.socks_port})" if args.mode == "tor" else "direct loopback"

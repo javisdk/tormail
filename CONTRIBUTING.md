@@ -22,4 +22,4 @@ docker compose build
 ```
 
 4. If you change configuration templates or runtime behavior, update `README.md` and the relevant file under `docs/` in the same change.
-5. Be accurate in claims: do not label changes as production-ready or formally secure without verifiable evidence.
+5. Keep technical claims accurate and verifiable: document known limitations explicitly and never claim formal audits, certifications, or federation support that do not exist.
