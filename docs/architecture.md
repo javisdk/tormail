@@ -20,10 +20,11 @@ Tormail runs three services on a single host (bare-metal/VM or container):
 2. Tor on the server forwards the stream to `127.0.0.1:587` (Postfix).
 3. Postfix verifies credentials against Dovecot over the Unix socket `/var/spool/postfix/private/auth`.
 4. Postfix enforces:
-   - unauthenticated submission rejected (`554`)
+   - unauthenticated submission rejected before recipient lookup (`554`, preventing recipient enumeration)
    - external domains rejected (`554`)
-   - unknown local recipients rejected (`550`)
-   - sender address differing from the authenticated login rejected (`553`)
+   - unknown local recipients rejected for authenticated users (`550`)
+   - null sender (`MAIL FROM:<>`) rejected (`554`)
+   - SMTP envelope sender (`MAIL FROM`) differing from the authenticated login rejected (`553`; header-level `From:` spoofing is not separately enforced)
 5. Accepted mail is delivered into `/var/vmail/<user>@<onion>/Maildir/`.
 6. Client B connects to `<service>.onion:143` via Tor and reads the message over IMAP from Dovecot.
 

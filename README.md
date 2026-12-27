@@ -49,12 +49,13 @@ See [docs/architecture.md](docs/architecture.md) for protocol design, message fl
 - **Tor v3 onion-only exposure**: publishes authenticated SMTP submission (`587`) and IMAP (`143`) over an `Ed25519` hidden service; port `25` and outbound relay are disabled.
 - **Single-server internal delivery**: Postfix `3.10` + Dovecot `2.4` with Maildir storage under `/var/vmail` and Dovecot SASL over `/var/spool/postfix/private/auth`.
 - **Enforced SMTP/IMAP policies** (automated via `scripts/verify-mail.py`):
-  - unauthenticated send rejected (`554 Access denied`)
+  - unauthenticated send rejected before recipient lookup (`554 Access denied`, preventing recipient enumeration)
   - authenticated SASL login accepted (`235 authenticated`)
   - external domain relay rejected (`554 Relay access denied`)
-  - unknown local recipient rejected (`550 User unknown in virtual mailbox table`)
-  - sender/login mismatch rejected (`553 rejected`)
-  - accepted local delivery retrieved over IMAP `143`
+  - unknown local recipient rejected for authenticated users (`550 User unknown in virtual mailbox table`)
+  - null sender (`MAIL FROM:<>`) rejected (`554 Null sender not allowed`)
+  - SMTP envelope sender (`MAIL FROM`) mismatch rejected (`553 rejected`; header-level `From:` spoofing is not checked separately)
+  - accepted local delivery retrieved over IMAP `143` with exact `Subject` header verification
 - **Idempotent provisioning**: generates random per-account passwords (`openssl rand -hex 24`) stored in a `0700` secrets directory and writes `{SHA512-CRYPT}` hashes only to Dovecot's `passwd-file`.
 - **Encrypted backup and restore checks**: symmetric AES-256 GPG archives (`scripts/backup-encrypted.sh`) with atomic writes (`flock` + `mktemp`) and non-destructive byte-for-byte validation (`scripts/verify-restore.sh`).
 - **Hardened container defaults**: `debian:trixie-slim`, no published host ports, `cap_drop: [ALL]` with minimal `cap_add`, `no-new-privileges:true`, named persistent volumes, and a built-in health check.
@@ -122,17 +123,17 @@ dovecot --version
 
 #### Common post-install steps
 
-1. Copy the `HiddenServiceDir` / `HiddenServicePort` block from [config/torrc.example](config/torrc.example) into `/etc/tor/torrc`.
+1. Copy the `HiddenServiceDir` / `HiddenServicePort` block from [config/torrc.example](config/torrc.example) into `/etc/tor/torrc`. Ensure `/var/lib/tor/tormail` is owned by your distribution's Tor user (`debian-tor` on Debian/Ubuntu, `toranon` on Fedora/RHEL, `tor` on Arch).
 2. Restart Tor so `/var/lib/tor/tormail/hostname` is created:
    - Debian/Ubuntu: `sudo systemctl restart tor@default`
    - Fedora/RHEL/Arch: `sudo systemctl restart tor`
-3. Provision Postfix and Dovecot (idempotent):
+3. Provision Postfix and Dovecot (idempotent; auto-detects `default_database_type` such as `hash` or `lmdb` on Arch):
 
 ```bash
 sudo bash scripts/configure-mail.sh
 ```
 
-Note: on Fedora/RHEL-family hosts, review SELinux contexts and unit names if services are denied access to `/var/spool/postfix/private/auth` or `/var/vmail`.
+Note: on Fedora/RHEL-family hosts, review SELinux contexts and unit names if services are denied access to `/var/spool/postfix/private/auth` or `/var/vmail`. On Fedora/RHEL and Arch, stop/mask any pre-existing `postfix`/`dovecot` units if they conflict during initial setup.
 
 ## One-Command Verification
 
@@ -146,7 +147,7 @@ docker compose exec -T tormail sh -ec '
   python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag smoke1
   test -s /var/lib/tormail-secrets/backup-passphrase || (openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase)
   archive="$(/opt/tormail/scripts/backup-encrypted.sh)"
-  /opt/tormail/scripts/verify-restore.sh "$archive"
+  /opt/tormail/scripts/verify-restore.sh --require-message "$archive"
 '
 ```
 
@@ -172,7 +173,7 @@ Copy `.env.example` to `.env` before running Docker Compose.
 | `TORMAIL_SECRETS_DIR` | `/var/lib/tormail-secrets` | Private (`0700`) generated account passwords |
 | `TORMAIL_VMAIL_DIR` | `/var/vmail` | Maildir storage root |
 | `TORMAIL_BACKUP_DIR` | `/backup` | Backup destination |
-| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `/var/lib/tormail-secrets/backup-passphrase` | Path to passphrase file (`0600`) for symmetric GPG backups |
+| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `/var/lib/tormail-secrets/backup-passphrase` | Path to passphrase file (`0600` or `0400`) for symmetric GPG backups |
 | `TORMAIL_REQUIRE_BACKUP_MOUNT` | `false` (Docker) / `true` (script default) | Require `/backup` to be a mount point |
 
 Never commit `.env`, generated passwords, Tor keys (`hs_ed25519_*`), or backup archives.
@@ -207,11 +208,11 @@ Executed on Linux with Docker Engine, Docker Compose v2, and Python 3.12 (`debia
 | SVG button XML | `python3` (`xml.etree.ElementTree.parse`) | Passed (`5/5` SVGs valid XML) |
 | Shell syntax | `bash -n scripts/*.sh docker/*.sh` | Passed |
 | Python syntax | `python3 -m py_compile scripts/verify-mail.py tests/test_verify_mail.py` | Passed |
-| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`5/5` tests in `0.000s`) |
+| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`18/18` tests) |
 | Compose validation | `docker compose config -q` | Passed |
 | Docker image build | `docker compose build` | Passed |
 | Health check & port isolation | `healthcheck.sh` + `ss -H -ltn ...` | `healthy`; only `127.0.0.1:143`, `127.0.0.1:587` (and `127.0.0.1:9050` with Tor enabled); port `25` closed |
-| Offline SMTP/IMAP policy check | `verify-mail.py send --mode direct --tag smoke1` | `554 Access denied`, `235 authenticated`, `554 Relay access denied`, `550 User unknown`, `553 rejected`, IMAP subject verified |
+| Offline SMTP/IMAP policy check | `verify-mail.py send --mode direct --tag smoke1` | `554 Access denied` (unauth + unknown recipient), `235 authenticated`, `554 Relay access denied`, `550 User unknown`, `554 Null sender not allowed`, `553 rejected`, exact IMAP `Subject` verified |
 | Offline IMAP read check | `verify-mail.py read --mode direct --tag smoke1` | Passed (`Tormail SMTP/IMAP verification smoke1`) |
 | Encrypted backup & restore | `backup-encrypted.sh` + `verify-restore.sh` | Passed (`AES256.CFB`, `cmp OK` on Tor config, Postfix config, Dovecot config, mail accounts DB, and Maildir message) |
 | Live Tor onion end-to-end | `TORMAIL_ENABLE_TOR=true` + `verify-mail.py send --mode tor --tag tor-e2e --timeout 90` | Passed (`Bootstrapped 100%`, SMTP `587` and IMAP `143` verified via `127.0.0.1:9050` SOCKS5) |

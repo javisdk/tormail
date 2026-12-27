@@ -10,14 +10,65 @@ PASSPHRASE_FILE="${TORMAIL_BACKUP_PASSPHRASE_FILE:-$SECRETS_DIR/backup-passphras
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
 VMAIL_DIR="${TORMAIL_VMAIL_DIR:-/var/vmail}"
 REQUIRE_MOUNT="${TORMAIL_REQUIRE_BACKUP_MOUNT:-true}"
-LOCK_FILE="/run/lock/tormail-backup.lock"
+LOCK_DIR="/run/tormail"
+LOCK_FILE="$LOCK_DIR/backup.lock"
 
 validate_abs_path() {
   local label="$1" value="$2"
-  if [[ "$value" != /* || "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *"/../"* || "$value" == */.. ]]; then
+  if [[ -z "$value" \
+     || "$value" != /* \
+     || "$value" == "/" \
+     || "$value" == *//* \
+     || "$value" == */ \
+     || "$value" == *$'\n'* \
+     || "$value" == *$'\r'* \
+     || "$value" == *"/../"* \
+     || "$value" == */.. \
+     || "$value" == *"/./"* \
+     || "$value" == */. \
+     || ! "$value" =~ ^/[A-Za-z0-9._/@:+-]+$ ]]; then
     echo "Invalid absolute path for $label" >&2
     exit 1
   fi
+}
+
+require_bool() {
+  local label="$1" value="$2"
+  if [[ "$value" != "true" && "$value" != "false" ]]; then
+    echo "Invalid boolean for $label: expected 'true' or 'false'" >&2
+    exit 1
+  fi
+}
+
+validate_passphrase_file() {
+  local file="$1"
+  if [[ -L "$file" || ! -f "$file" || ! -s "$file" ]]; then
+    echo "Missing, empty, or non-regular backup passphrase file: $file" >&2
+    exit 1
+  fi
+  local pass_mode
+  pass_mode="$(stat -c '%a' -- "$file")"
+  if [[ "$pass_mode" != "600" && "$pass_mode" != "400" ]]; then
+    echo "Insecure permissions on passphrase file ($pass_mode); expected 0600 or 0400: $file" >&2
+    exit 1
+  fi
+  python3 - "$file" <<'PY'
+import sys
+
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read()
+if b"\x00" in raw:
+    raise SystemExit("Passphrase file must not contain NUL bytes")
+if b"\r" in raw:
+    raise SystemExit("Passphrase file must use LF line endings (no CR bytes)")
+if not raw.endswith(b"\n"):
+    raise SystemExit("Passphrase file must end with a single LF newline")
+body = raw[:-1]
+if b"\n" in body or not body:
+    raise SystemExit("Passphrase file must contain a single non-empty line")
+if not body.strip():
+    raise SystemExit("Passphrase file must not be whitespace-only")
+PY
 }
 
 validate_abs_path TORMAIL_BACKUP_DIR "$BACKUP_DIR"
@@ -25,6 +76,125 @@ validate_abs_path TORMAIL_SECRETS_DIR "$SECRETS_DIR"
 validate_abs_path TORMAIL_BACKUP_PASSPHRASE_FILE "$PASSPHRASE_FILE"
 validate_abs_path TORMAIL_TOR_DIR "$TOR_DIR"
 validate_abs_path TORMAIL_VMAIL_DIR "$VMAIL_DIR"
+if [[ "$VMAIL_DIR" == *%* ]]; then
+  echo "Invalid TORMAIL_VMAIL_DIR: must not contain '%'" >&2
+  exit 1
+fi
+require_bool TORMAIL_REQUIRE_BACKUP_MOUNT "$REQUIRE_MOUNT"
+
+paths_overlap() {
+  local a="$1" b="$2"
+  [[ "$a" == "$b" || "$a" == "$b"/* || "$b" == "$a"/* ]]
+}
+
+backup_real="$(realpath -m -- "$BACKUP_DIR")"
+secrets_real="$(realpath -m -- "$SECRETS_DIR")"
+pass_real="$(realpath -m -- "$PASSPHRASE_FILE")"
+vmail_real="$(realpath -m -- "$VMAIL_DIR")"
+tor_real="$(realpath -m -- "$TOR_DIR")"
+var_lib_tor_real="$(realpath -m -- /var/lib/tor)"
+run_tor_real="$(realpath -m -- /run/tor)"
+
+dirs=(
+  "TORMAIL_BACKUP_DIR|$backup_real"
+  "TORMAIL_SECRETS_DIR|$secrets_real"
+  "TORMAIL_VMAIL_DIR|$vmail_real"
+  "TORMAIL_TOR_DIR|$tor_real"
+)
+
+for sys_dir in /var /var/lib /run /tmp /root /opt /home; do
+  for entry in "${dirs[@]}"; do
+    entry_label="${entry%%|*}"
+    entry_path="${entry#*|}"
+    if [[ "$entry_path" == "$sys_dir" ]]; then
+      echo "Refusing unsafe system directory for $entry_label: $entry_path" >&2
+      exit 1
+    fi
+  done
+done
+
+for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool; do
+  for entry in "${dirs[@]}"; do
+    entry_label="${entry%%|*}"
+    entry_path="${entry#*|}"
+    if [[ "$entry_path" == "$sys_tree" || "$entry_path" == "$sys_tree"/* ]]; then
+      echo "Refusing unsafe system directory for $entry_label: $entry_path" >&2
+      exit 1
+    fi
+  done
+done
+
+if [[ "$tor_real" == "$var_lib_tor_real" || "$var_lib_tor_real" == "$tor_real"/* ]]; then
+  echo "Directory overlap rejected between TORMAIL_TOR_DIR ($tor_real) and /var/lib/tor ($var_lib_tor_real)" >&2
+  exit 1
+fi
+
+if paths_overlap "$tor_real" "$run_tor_real"; then
+  echo "Directory overlap rejected between TORMAIL_TOR_DIR ($tor_real) and /run/tor ($run_tor_real)" >&2
+  exit 1
+fi
+
+for (( i=0; i<${#dirs[@]}; i++ )); do
+  a_label="${dirs[i]%%|*}"
+  a_path="${dirs[i]#*|}"
+  for (( j=i+1; j<${#dirs[@]}; j++ )); do
+    b_label="${dirs[j]%%|*}"
+    b_path="${dirs[j]#*|}"
+    if paths_overlap "$a_path" "$b_path"; then
+      echo "$a_label ($a_path) must not equal or be inside or contain $b_label ($b_path)" >&2
+      exit 1
+    fi
+  done
+done
+
+for tor_entry in "/var/lib/tor|$var_lib_tor_real" "/run/tor|$run_tor_real"; do
+  tor_label="${tor_entry%%|*}"
+  tor_path="${tor_entry#*|}"
+  for data_entry in \
+    "TORMAIL_SECRETS_DIR|$secrets_real" \
+    "TORMAIL_VMAIL_DIR|$vmail_real" \
+    "TORMAIL_BACKUP_DIR|$backup_real"; do
+    data_label="${data_entry%%|*}"
+    data_path="${data_entry#*|}"
+    if paths_overlap "$tor_path" "$data_path"; then
+      echo "Directory overlap rejected between $tor_label ($tor_path) and $data_label ($data_path)" >&2
+      exit 1
+    fi
+  done
+done
+
+if [[ "$pass_real" == "$secrets_real/active-onion" ]]; then
+  echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not point to $SECRETS_DIR/active-onion" >&2
+  exit 1
+fi
+
+for pass_forbidden in \
+  "TORMAIL_BACKUP_DIR|$backup_real" \
+  "TORMAIL_VMAIL_DIR|$vmail_real" \
+  "TORMAIL_TOR_DIR|$tor_real" \
+  "/etc/postfix|$(realpath -m -- /etc/postfix)" \
+  "/etc/dovecot|$(realpath -m -- /etc/dovecot)" \
+  "/etc/tor|$(realpath -m -- /etc/tor)"; do
+  fb_label="${pass_forbidden%%|*}"
+  fb_path="${pass_forbidden#*|}"
+  if paths_overlap "$pass_real" "$fb_path"; then
+    echo "TORMAIL_BACKUP_PASSPHRASE_FILE ($pass_real) must not overlap $fb_label ($fb_path)" >&2
+    exit 1
+  fi
+done
+
+if [[ -L "$TOR_DIR" || "$TOR_DIR" != "$tor_real" ]]; then
+  echo "TORMAIL_TOR_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $TOR_DIR" >&2
+  exit 1
+fi
+if [[ -L "$VMAIL_DIR" || "$VMAIL_DIR" != "$vmail_real" ]]; then
+  echo "TORMAIL_VMAIL_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $VMAIL_DIR" >&2
+  exit 1
+fi
+if [[ -L "$BACKUP_DIR" ]]; then
+  echo "TORMAIL_BACKUP_DIR must not be a symlink; use the canonical path: $BACKUP_DIR" >&2
+  exit 1
+fi
 
 if [[ "$REQUIRE_MOUNT" == "true" ]]; then
   mountpoint -q "$BACKUP_DIR" || {
@@ -36,23 +206,14 @@ else
   chmod 0700 "$BACKUP_DIR"
 fi
 
-mkdir -p "$(dirname "$LOCK_FILE")"
+install -d -o root -g root -m 0700 "$LOCK_DIR"
 exec 8>"$LOCK_FILE"
 flock -n 8 || {
   echo "Another backup is already running" >&2
   exit 1
 }
 
-if [[ ! -s "$PASSPHRASE_FILE" ]]; then
-  echo "Missing backup passphrase file: $PASSPHRASE_FILE" >&2
-  exit 1
-fi
-
-pass_mode="$(stat -c '%a' "$PASSPHRASE_FILE")"
-if (( 0$pass_mode & 077 )); then
-  echo "Insecure permissions on passphrase file ($pass_mode); expected 0600 or 0400: $PASSPHRASE_FILE" >&2
-  exit 1
-fi
+validate_passphrase_file "$PASSPHRASE_FILE"
 
 tor_rel="${TOR_DIR#/}"
 vmail_rel="${VMAIL_DIR#/}"
@@ -77,16 +238,52 @@ if [[ -d "$TOR_DIR" ]]; then
   items=("$tor_rel" "${items[@]}")
 fi
 
-dest="$BACKUP_DIR/tormail-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.gpg"
+suffix="$(openssl rand -hex 3)"
+dest="$BACKUP_DIR/tormail-$(date -u +%Y%m%dT%H%M%SZ)-${suffix}.tar.gz.gpg"
+if [[ -e "$dest" || -L "$dest" ]]; then
+  echo "Backup destination already exists: $dest" >&2
+  exit 1
+fi
+tmp=""
+gpg_home=""
+trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi; if [[ -n "$gpg_home" ]]; then rm -rf -- "$gpg_home"; fi' EXIT
 tmp="$(mktemp "$BACKUP_DIR/.tormail-XXXXXX")"
-trap 'rm -f -- "$tmp"' EXIT
+gpg_home="$(mktemp -d -p "${TMPDIR:-/tmp}" tormail-gnupg.XXXXXX)"
+chmod 0700 "$gpg_home"
 
+set +e
 tar -C / -czf - "${items[@]}" |
-  gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --no-symkey-cache \
+  gpg --no-options --homedir "$gpg_home" --batch --yes --pinentry-mode loopback \
+    --passphrase-fd 3 --no-symkey-cache \
     --symmetric --cipher-algo AES256 \
     --s2k-digest-algo SHA512 --s2k-mode 3 --s2k-count 65011712 \
     --output "$tmp" 3<"$PASSPHRASE_FILE"
+pipe_rc=("${PIPESTATUS[@]}")
+set -e
+
+tar_rc="${pipe_rc[0]:-1}"
+gpg_rc="${pipe_rc[1]:-1}"
+
+if (( gpg_rc != 0 )); then
+  echo "gpg encryption failed with exit code $gpg_rc" >&2
+  exit "$gpg_rc"
+fi
+if (( tar_rc >= 2 )); then
+  echo "tar failed with exit code $tar_rc" >&2
+  exit "$tar_rc"
+fi
+if (( tar_rc == 1 )); then
+  echo "Warning: tar reported files changed while reading (exit 1); continuing" >&2
+fi
 
 chmod 0600 "$tmp"
-mv -T -- "$tmp" "$dest"
+if ! mv -nT -- "$tmp" "$dest"; then
+  echo "Failed to finalize backup destination without overwriting: $dest" >&2
+  exit 1
+fi
+if [[ -e "$tmp" ]]; then
+  echo "Refusing to overwrite existing backup destination: $dest" >&2
+  exit 1
+fi
+tmp=""
 printf '%s\n' "$dest"

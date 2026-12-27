@@ -11,16 +11,144 @@ ENABLE_SOCKS="${TORMAIL_ENABLE_SOCKS:-true}"
 
 validate_abs_path() {
   local label="$1" value="$2"
-  if [[ "$value" != /* || "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *"/../"* || "$value" == */.. ]]; then
+  if [[ -z "$value" \
+     || "$value" != /* \
+     || "$value" == "/" \
+     || "$value" == *//* \
+     || "$value" == */ \
+     || "$value" == *$'\n'* \
+     || "$value" == *$'\r'* \
+     || "$value" == *"/../"* \
+     || "$value" == */.. \
+     || "$value" == *"/./"* \
+     || "$value" == */. \
+     || ! "$value" =~ ^/[A-Za-z0-9._/@:+-]+$ ]]; then
     echo "Invalid absolute path for $label" >&2
     exit 1
   fi
 }
 
+require_bool() {
+  local label="$1" value="$2"
+  if [[ "$value" != "true" && "$value" != "false" ]]; then
+    echo "Invalid boolean for $label: expected 'true' or 'false'" >&2
+    exit 1
+  fi
+}
+
+ensure_dir_with_parents() {
+  local dir="$1" owner="$2" group="$3" mode="$4"
+  local parent
+  parent="$(dirname -- "$dir")"
+  if [[ "$parent" != "/" && ! -d "$parent" ]]; then
+    (umask 022 && mkdir -p -- "$parent")
+  fi
+  install -d -o "$owner" -g "$group" -m "$mode" -- "$dir"
+}
+
 validate_abs_path TORMAIL_TOR_DIR "$TOR_DIR"
 validate_abs_path TORMAIL_SECRETS_DIR "$SECRETS_DIR"
 validate_abs_path TORMAIL_VMAIL_DIR "$VMAIL_DIR"
+if [[ "$VMAIL_DIR" == *%* ]]; then
+  echo "Invalid TORMAIL_VMAIL_DIR: must not contain '%'" >&2
+  exit 1
+fi
 validate_abs_path TORMAIL_BACKUP_DIR "$BACKUP_DIR"
+require_bool TORMAIL_ENABLE_TOR "$ENABLE_TOR"
+require_bool TORMAIL_ENABLE_SOCKS "$ENABLE_SOCKS"
+
+paths_overlap() {
+  local a="$1" b="$2"
+  [[ "$a" == "$b" || "$a" == "$b"/* || "$b" == "$a"/* ]]
+}
+
+tor_real="$(realpath -m -- "$TOR_DIR")"
+var_lib_tor_real="$(realpath -m -- /var/lib/tor)"
+run_tor_real="$(realpath -m -- /run/tor)"
+secrets_real="$(realpath -m -- "$SECRETS_DIR")"
+vmail_real="$(realpath -m -- "$VMAIL_DIR")"
+backup_real="$(realpath -m -- "$BACKUP_DIR")"
+
+dirs=(
+  "TORMAIL_TOR_DIR|$tor_real"
+  "TORMAIL_SECRETS_DIR|$secrets_real"
+  "TORMAIL_VMAIL_DIR|$vmail_real"
+  "TORMAIL_BACKUP_DIR|$backup_real"
+)
+
+for sys_dir in /var /var/lib /run /tmp /root /opt /home; do
+  for entry in "${dirs[@]}"; do
+    entry_label="${entry%%|*}"
+    entry_path="${entry#*|}"
+    if [[ "$entry_path" == "$sys_dir" ]]; then
+      echo "Refusing unsafe system directory for $entry_label: $entry_path" >&2
+      exit 1
+    fi
+  done
+done
+
+for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool; do
+  for entry in "${dirs[@]}"; do
+    entry_label="${entry%%|*}"
+    entry_path="${entry#*|}"
+    if [[ "$entry_path" == "$sys_tree" || "$entry_path" == "$sys_tree"/* ]]; then
+      echo "Refusing unsafe system directory for $entry_label: $entry_path" >&2
+      exit 1
+    fi
+  done
+done
+
+if [[ "$tor_real" == "$var_lib_tor_real" || "$var_lib_tor_real" == "$tor_real"/* ]]; then
+  echo "Directory overlap rejected between TORMAIL_TOR_DIR ($tor_real) and /var/lib/tor ($var_lib_tor_real)" >&2
+  exit 1
+fi
+
+if paths_overlap "$tor_real" "$run_tor_real"; then
+  echo "Directory overlap rejected between TORMAIL_TOR_DIR ($tor_real) and /run/tor ($run_tor_real)" >&2
+  exit 1
+fi
+
+for (( i=0; i<${#dirs[@]}; i++ )); do
+  a_label="${dirs[i]%%|*}"
+  a_path="${dirs[i]#*|}"
+  for (( j=i+1; j<${#dirs[@]}; j++ )); do
+    b_label="${dirs[j]%%|*}"
+    b_path="${dirs[j]#*|}"
+    if paths_overlap "$a_path" "$b_path"; then
+      echo "Directory overlap rejected between $a_label ($a_path) and $b_label ($b_path)" >&2
+      exit 1
+    fi
+  done
+done
+
+for tor_entry in "/var/lib/tor|$var_lib_tor_real" "/run/tor|$run_tor_real"; do
+  tor_label="${tor_entry%%|*}"
+  tor_path="${tor_entry#*|}"
+  for data_entry in \
+    "TORMAIL_SECRETS_DIR|$secrets_real" \
+    "TORMAIL_VMAIL_DIR|$vmail_real" \
+    "TORMAIL_BACKUP_DIR|$backup_real"; do
+    data_label="${data_entry%%|*}"
+    data_path="${data_entry#*|}"
+    if paths_overlap "$tor_path" "$data_path"; then
+      echo "Directory overlap rejected between $tor_label ($tor_path) and $data_label ($data_path)" >&2
+      exit 1
+    fi
+  done
+done
+
+if [[ "$ENABLE_TOR" == "true" ]]; then
+  if [[ -n "${TORMAIL_ONION_DOMAIN:-}" ]]; then
+    echo "TORMAIL_ONION_DOMAIN must not be set when TORMAIL_ENABLE_TOR=true (would split onion identity)" >&2
+    exit 1
+  fi
+  unset TORMAIL_ONION_DOMAIN
+else
+  if [[ -z "${TORMAIL_ONION_DOMAIN:-}" ]]; then
+    echo "TORMAIL_ENABLE_TOR=false requires TORMAIL_ONION_DOMAIN to be set (56 base32 chars + '.onion')" >&2
+    exit 1
+  fi
+fi
 
 read_numeric_pid() {
   local pid_file="$1" pid=""
@@ -32,33 +160,70 @@ read_numeric_pid() {
   fi
 }
 
-tor_pid=""
+is_pid_alive() {
+  local pid="$1" stat_line="" state=""
+  kill -0 "$pid" >/dev/null 2>&1 || return 1
+  if [[ -d "/proc/$pid" ]]; then
+    stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
+    stat_line="${stat_line##*) }"
+    state="${stat_line%% *}"
+    [[ "$state" != "Z" ]]
+  fi
+}
 
-shutdown() {
+tor_pid=""
+services_stopped=0
+
+stop_services() {
+  if (( services_stopped != 0 )); then
+    return 0
+  fi
+  services_stopped=1
   local dovecot_pid=""
-  echo "Stopping Tormail services..."
   postfix stop >/dev/null 2>&1 || true
   dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
-  if [[ -n "$dovecot_pid" ]]; then
+  if [[ -n "$dovecot_pid" ]] && kill -0 "$dovecot_pid" >/dev/null 2>&1; then
     kill -TERM "$dovecot_pid" >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      if ! kill -0 "$dovecot_pid" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.25
+    done
   fi
   if [[ -n "$tor_pid" ]] && kill -0 "$tor_pid" >/dev/null 2>&1; then
     kill -TERM "$tor_pid" >/dev/null 2>&1 || true
     wait "$tor_pid" >/dev/null 2>&1 || true
   fi
+}
+
+shutdown() {
+  trap '' SIGTERM SIGINT
+  echo "Stopping Tormail services..."
+  stop_services
   exit 0
 }
 
-trap shutdown SIGTERM SIGINT
+cleanup() {
+  local rc=$?
+  trap '' SIGTERM SIGINT
+  stop_services
+  exit "$rc"
+}
 
-mkdir -p "$SECRETS_DIR" "$VMAIL_DIR" "$BACKUP_DIR"
-chmod 0700 "$SECRETS_DIR" "$BACKUP_DIR"
+trap shutdown SIGTERM SIGINT
+trap cleanup EXIT
+
+ensure_dir_with_parents "$SECRETS_DIR" root root 0700
+ensure_dir_with_parents "$VMAIL_DIR" root root 0700
+ensure_dir_with_parents "$BACKUP_DIR" root root 0700
 
 if [[ "$ENABLE_TOR" == "true" ]]; then
-  mkdir -p "$TOR_DIR" /var/lib/tor /run/tor
-  chown -R debian-tor:debian-tor /var/lib/tor /run/tor
-  chmod 0700 "$TOR_DIR"
-  if [[ -f "$TOR_DIR/hs_ed25519_secret_key" ]]; then
+  ensure_dir_with_parents "$TOR_DIR" debian-tor debian-tor 0700
+  mkdir -p /var/lib/tor /run/tor
+  chown -R debian-tor:debian-tor "$TOR_DIR" /var/lib/tor /run/tor
+  chmod 0700 "$TOR_DIR" /var/lib/tor /run/tor
+  if [[ ! -L "$TOR_DIR/hs_ed25519_secret_key" && -f "$TOR_DIR/hs_ed25519_secret_key" ]]; then
     chmod 0600 "$TOR_DIR/hs_ed25519_secret_key"
   fi
 
@@ -97,10 +262,6 @@ if [[ "$ENABLE_TOR" == "true" ]]; then
     exit 1
   fi
 else
-  if [[ -z "${TORMAIL_ONION_DOMAIN:-}" ]]; then
-    echo "TORMAIL_ENABLE_TOR=false requires TORMAIL_ONION_DOMAIN to be set (56 base32 chars + '.onion')" >&2
-    exit 1
-  fi
   echo "Tor daemon disabled (offline mode); using configured onion domain for local mail testing."
 fi
 
@@ -128,7 +289,7 @@ echo "Tormail services started (SMTP 127.0.0.1:587, IMAP 127.0.0.1:143, port 25 
 
 # Supervise processes cleanly.
 while true; do
-  if [[ "$ENABLE_TOR" == "true" ]] && ! kill -0 "$tor_pid" >/dev/null 2>&1; then
+  if [[ "$ENABLE_TOR" == "true" ]] && ! is_pid_alive "$tor_pid"; then
     echo "Tor process exited unexpectedly" >&2
     exit 1
   fi

@@ -67,4 +67,19 @@ jobs:
           docker compose exec -T tormail python3 /opt/tormail/scripts/verify-mail.py read --mode direct --tag ci-smoke
           docker compose exec -T tormail sh -c 'openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase && chmod 0600 /var/lib/tormail-secrets/backup-passphrase'
           archive="$(docker compose exec -T tormail /opt/tormail/scripts/backup-encrypted.sh)"
-          docker compose exec -T tormail /opt/tormail/scripts/verify-restore.sh "$archive"
+          docker compose exec -T tormail /opt/tormail/scripts/verify-restore.sh --require-message "$archive"
+          docker compose exec -T tormail sh -ec '
+            tmp_torrc="$(mktemp)"
+            trap "rm -f -- \"$tmp_torrc\"" EXIT
+            cat > "$tmp_torrc" <<EOF
+          DataDirectory /var/lib/tor
+          SocksPort 127.0.0.1:9050
+          HiddenServiceDir /var/lib/tor/tormail
+          HiddenServiceVersion 3
+          HiddenServicePort 587 127.0.0.1:587
+          HiddenServicePort 143 127.0.0.1:143
+          EOF
+            chmod 0644 "$tmp_torrc"
+            install -d -o debian-tor -g debian-tor -m 0700 /var/lib/tor /var/lib/tor/tormail
+            setpriv --reuid=debian-tor --regid=debian-tor --init-groups tor --verify-config -f "$tmp_torrc"
+          '
