@@ -1,0 +1,15 @@
+# Tormail onion service configuration template (Tor v3 / Ed25519)
+# Place the active block in /etc/tor/torrc (manual setup) or let the Docker
+# entrypoint render it from environment variables.
+#
+# Only authenticated SMTP submission (587) and IMAP (143) are published.
+# Port 25 (server-to-server relay) is intentionally omitted because all users
+# belong to this single server and external relay is disabled.
+
+HiddenServiceDir /var/lib/tor/tormail
+HiddenServiceVersion 3
+HiddenServicePort 587 127.0.0.1:587
+HiddenServicePort 143 127.0.0.1:143
+
+# Optional local SOCKS5 proxy for running verify-mail.py --mode tor from the host
+# SocksPort 127.0.0.1:9050
