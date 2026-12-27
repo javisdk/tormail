@@ -3,7 +3,7 @@
 Tormail provides two scripts for symmetric AES-256 GPG backups and non-destructive restore checks:
 
 - `scripts/backup-encrypted.sh`: archives Tor configuration and onion keys (when present), Postfix config and source lookup map files, Dovecot config and hashed account database, and `/var/vmail`, encrypts the tarball with `gpg --symmetric --cipher-algo AES256`, and writes atomically using `flock` and `mktemp`.
-- `scripts/verify-restore.sh`: decrypts an archive into an isolated temporary directory (preferring `/dev/shm` when sufficient free space is available, otherwise falling back to `${TMPDIR:-/tmp}`), compares critical files byte-for-byte with `cmp`, verifies Maildir messages when present (or requires at least one with `--require-message`, tolerating `new/` -> `cur/` flag moves), and removes the temporary directory on exit without touching live services.
+- `scripts/verify-restore.sh`: decrypts an archive into an isolated temporary directory (preferring `/dev/shm` when sufficient free space is available, otherwise warning and falling back to `${TMPDIR:-/tmp}`), compares critical files byte-for-byte with `cmp`, verifies a single sampled Maildir message when present (or requires at least one with `--require-message`, tolerating `new/` -> `cur/` flag moves), and removes the temporary directory on exit without touching live services.
 
 ## Create a Passphrase
 
@@ -12,7 +12,7 @@ openssl rand -base64 32 > /var/lib/tormail-secrets/backup-passphrase
 chmod 0600 /var/lib/tormail-secrets/backup-passphrase
 ```
 
-The passphrase file must contain a **single non-empty LF-terminated line** (no CR bytes or extra lines) and have restrictive permissions (`0600` or `0400`). Both `backup-encrypted.sh` and `verify-restore.sh` reject multi-line or world/group-readable passphrase files.
+The passphrase file must be owned by **root (`uid 0`)**, contain a **single non-empty LF-terminated line** (no CR bytes or extra lines, max 1024 bytes), and have restrictive permissions (`0600` or `0400`). Both `backup-encrypted.sh` and `verify-restore.sh` reject non-root ownership, oversized/multi-line, or world/group-readable passphrase files.
 
 Store a separate copy of the passphrase **outside** the server. Without it, encrypted archives cannot be recovered.
 
@@ -53,6 +53,8 @@ fi
 
 > **Important:** Do **not** re-run `scripts/configure-mail.sh` after restoring unless you have also preserved `/etc/dovecot/mail-accounts` and `$TORMAIL_SECRETS_DIR`. If per-account password files are missing, `configure-mail.sh` will generate new passwords and overwrite `/etc/dovecot/mail-accounts`, breaking existing client logins.
 
-## Operational Caveat
+## Operational Caveats
 
-RAID 1 protects against a single disk failure, not host loss or deletion. Always copy encrypted backup archives off-host and retain the decryption passphrase separately.
+- **Off-host copies:** RAID 1 protects against a single disk failure, not host loss or deletion. Always copy encrypted backup archives off-host and retain the decryption passphrase separately.
+- **`/dev/shm` sizing:** `verify-restore.sh` prefers `/dev/shm` for decrypted temporary extraction to keep plaintext in memory. Docker defaults `/dev/shm` to 64 MB; for larger mailboxes, increase `shm_size` in Compose (otherwise the script warns on stderr and falls back to `${TMPDIR:-/tmp}`).
+- **Single-message sampling:** `verify-restore.sh` byte-compares one sampled Maildir message from `new/` (falling back to `cur/`). It does not compare every message in the mailbox.

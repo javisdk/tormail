@@ -2,6 +2,7 @@
 # Create an AES-256 symmetric GPG-encrypted archive of Tormail state and configs.
 # Run as root. Store a copy of the archive AND the passphrase off-host separately.
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
 BACKUP_DIR="${TORMAIL_BACKUP_DIR:-/backup}"
@@ -9,6 +10,8 @@ SECRETS_DIR="${TORMAIL_SECRETS_DIR:-/var/lib/tormail-secrets}"
 PASSPHRASE_FILE="${TORMAIL_BACKUP_PASSPHRASE_FILE:-$SECRETS_DIR/backup-passphrase}"
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
 VMAIL_DIR="${TORMAIL_VMAIL_DIR:-/var/vmail}"
+ACCOUNT_A="${TORMAIL_ACCOUNT_A:-user-a}"
+ACCOUNT_B="${TORMAIL_ACCOUNT_B:-user-b}"
 REQUIRE_MOUNT="${TORMAIL_REQUIRE_BACKUP_MOUNT:-true}"
 LOCK_DIR="/run/tormail"
 LOCK_FILE="$LOCK_DIR/backup.lock"
@@ -32,6 +35,14 @@ validate_abs_path() {
   fi
 }
 
+validate_account() {
+  local name="$1"
+  if [[ ! $name =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+    echo "Invalid account name: $name (use lowercase ASCII, digits, '.', '_', or '-')" >&2
+    exit 1
+  fi
+}
+
 require_bool() {
   local label="$1" value="$2"
   if [[ "$value" != "true" && "$value" != "false" ]]; then
@@ -46,17 +57,39 @@ validate_passphrase_file() {
     echo "Missing, empty, or non-regular backup passphrase file: $file" >&2
     exit 1
   fi
-  local pass_mode
+  local pass_uid pass_mode
+  pass_uid="$(stat -c '%u' -- "$file")"
+  if [[ "$pass_uid" != "0" ]]; then
+    echo "Passphrase file must be owned by root (uid 0), got uid $pass_uid: $file" >&2
+    exit 1
+  fi
   pass_mode="$(stat -c '%a' -- "$file")"
   if [[ "$pass_mode" != "600" && "$pass_mode" != "400" ]]; then
     echo "Insecure permissions on passphrase file ($pass_mode); expected 0600 or 0400: $file" >&2
     exit 1
   fi
   python3 - "$file" <<'PY'
+import os
+import stat
 import sys
 
-with open(sys.argv[1], "rb") as fh:
-    raw = fh.read()
+flags = os.O_RDONLY | os.O_NOFOLLOW
+if hasattr(os, "O_NONBLOCK"):
+    flags |= os.O_NONBLOCK
+fd = os.open(sys.argv[1], flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit("Passphrase file must be a regular file")
+    if st.st_size > 1024:
+        raise SystemExit("Passphrase file must not exceed 1024 bytes")
+except BaseException:
+    os.close(fd)
+    raise
+with os.fdopen(fd, "rb") as fh:
+    raw = fh.read(1025)
+if len(raw) > 1024:
+    raise SystemExit("Passphrase file must not exceed 1024 bytes")
 if b"\x00" in raw:
     raise SystemExit("Passphrase file must not contain NUL bytes")
 if b"\r" in raw:
@@ -113,7 +146,7 @@ for sys_dir in /var /var/lib /run /tmp /root /opt /home; do
   done
 done
 
-for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool; do
+for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool /run/tormail /run/dovecot /var/lib/postfix /var/lib/dovecot; do
   for entry in "${dirs[@]}"; do
     entry_label="${entry%%|*}"
     entry_path="${entry#*|}"
@@ -168,10 +201,25 @@ if [[ "$pass_real" == "$secrets_real/active-onion" ]]; then
   exit 1
 fi
 
+for entry in "TORMAIL_ACCOUNT_A|$ACCOUNT_A" "TORMAIL_ACCOUNT_B|$ACCOUNT_B"; do
+  acc_var="${entry%%|*}"
+  acc_val="${entry#*|}"
+  validate_account "$acc_val"
+  acc_real="$(realpath -m -- "$secrets_real/$acc_val")"
+  if [[ "$pass_real" == "$acc_real" ]]; then
+    echo "TORMAIL_BACKUP_PASSPHRASE_FILE ($pass_real) must not point to active account secret ($acc_var)" >&2
+    exit 1
+  fi
+done
+
 for pass_forbidden in \
   "TORMAIL_BACKUP_DIR|$backup_real" \
   "TORMAIL_VMAIL_DIR|$vmail_real" \
   "TORMAIL_TOR_DIR|$tor_real" \
+  "/var/lib/tor|$var_lib_tor_real" \
+  "/run/tor|$run_tor_real" \
+  "/run/tormail|$(realpath -m -- /run/tormail)" \
+  "/run/dovecot|$(realpath -m -- /run/dovecot)" \
   "/etc/postfix|$(realpath -m -- /etc/postfix)" \
   "/etc/dovecot|$(realpath -m -- /etc/dovecot)" \
   "/etc/tor|$(realpath -m -- /etc/tor)"; do
@@ -191,8 +239,16 @@ if [[ -L "$VMAIL_DIR" || "$VMAIL_DIR" != "$vmail_real" ]]; then
   echo "TORMAIL_VMAIL_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $VMAIL_DIR" >&2
   exit 1
 fi
-if [[ -L "$BACKUP_DIR" ]]; then
-  echo "TORMAIL_BACKUP_DIR must not be a symlink; use the canonical path: $BACKUP_DIR" >&2
+if [[ -L "$SECRETS_DIR" || "$SECRETS_DIR" != "$secrets_real" ]]; then
+  echo "TORMAIL_SECRETS_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $SECRETS_DIR" >&2
+  exit 1
+fi
+if [[ -L "$BACKUP_DIR" || "$BACKUP_DIR" != "$backup_real" ]]; then
+  echo "TORMAIL_BACKUP_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $BACKUP_DIR" >&2
+  exit 1
+fi
+if [[ -L "$PASSPHRASE_FILE" || "$PASSPHRASE_FILE" != "$pass_real" ]]; then
+  echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not be a symlink or traverse symlinked parents; use the canonical path: $PASSPHRASE_FILE" >&2
   exit 1
 fi
 
@@ -206,7 +262,19 @@ else
   chmod 0700 "$BACKUP_DIR"
 fi
 
+if [[ -L "$LOCK_DIR" ]]; then
+  echo "Refusing symlinked lock directory: $LOCK_DIR" >&2
+  exit 1
+fi
 install -d -o root -g root -m 0700 "$LOCK_DIR"
+if [[ -L "$LOCK_FILE" ]]; then
+  echo "Refusing symlinked lock file: $LOCK_FILE" >&2
+  exit 1
+fi
+if [[ -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ]]; then
+  echo "Refusing non-regular lock file: $LOCK_FILE" >&2
+  exit 1
+fi
 exec 8>"$LOCK_FILE"
 flock -n 8 || {
   echo "Another backup is already running" >&2
@@ -228,13 +296,13 @@ items=(
   "$vmail_rel"
 )
 
-if [[ -f /etc/postfix/sender_access ]]; then
+if [[ ! -L /etc/postfix/sender_access && -f /etc/postfix/sender_access ]]; then
   items=(etc/postfix/sender_access "${items[@]}")
 fi
-if [[ -f /etc/tor/torrc ]]; then
+if [[ ! -L /etc/tor/torrc && -f /etc/tor/torrc ]]; then
   items=(etc/tor/torrc "${items[@]}")
 fi
-if [[ -d "$TOR_DIR" ]]; then
+if [[ ! -L "$TOR_DIR" && -d "$TOR_DIR" ]]; then
   items=("$tor_rel" "${items[@]}")
 fi
 

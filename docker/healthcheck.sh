@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
 ENABLE_TOR="${TORMAIL_ENABLE_TOR:-true}"

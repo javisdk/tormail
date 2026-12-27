@@ -19,7 +19,7 @@ services:
       TORMAIL_SECRETS_DIR: ${TORMAIL_SECRETS_DIR:-/var/lib/tormail-secrets}
       TORMAIL_VMAIL_DIR: ${TORMAIL_VMAIL_DIR:-/var/vmail}
       TORMAIL_BACKUP_DIR: ${TORMAIL_BACKUP_DIR:-/backup}
-      TORMAIL_BACKUP_PASSPHRASE_FILE: ${TORMAIL_BACKUP_PASSPHRASE_FILE:-/var/lib/tormail-secrets/backup-passphrase}
+      TORMAIL_BACKUP_PASSPHRASE_FILE: ${TORMAIL_BACKUP_PASSPHRASE_FILE:-${TORMAIL_SECRETS_DIR:-/var/lib/tormail-secrets}/backup-passphrase}
       TORMAIL_REQUIRE_BACKUP_MOUNT: ${TORMAIL_REQUIRE_BACKUP_MOUNT:-false}
     # No host ports published: Postfix (587) and Dovecot (143) listen on
     # loopback only and are reached through the Tor v3 onion service.

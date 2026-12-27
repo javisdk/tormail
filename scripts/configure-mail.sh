@@ -5,10 +5,12 @@
 # Run as root on Debian 13+, Ubuntu 25.10+/26.04+, Fedora/RHEL-family, or Arch Linux
 # with Postfix 3.10+ and Dovecot 2.4+ installed (uses Dovecot 2.4 configuration syntax).
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
 SECRETS_DIR="${TORMAIL_SECRETS_DIR:-/var/lib/tormail-secrets}"
+PASSPHRASE_FILE="${TORMAIL_BACKUP_PASSPHRASE_FILE:-$SECRETS_DIR/backup-passphrase}"
 VMAIL_DIR="${TORMAIL_VMAIL_DIR:-/var/vmail}"
 MAIL_HOSTNAME="${TORMAIL_HOSTNAME:-tormail.internal}"
 ACCOUNT_A="${TORMAIL_ACCOUNT_A:-user-a}"
@@ -66,6 +68,7 @@ ensure_dir_with_parents() {
 
 validate_abs_path TORMAIL_TOR_DIR "$TOR_DIR"
 validate_abs_path TORMAIL_SECRETS_DIR "$SECRETS_DIR"
+validate_abs_path TORMAIL_BACKUP_PASSPHRASE_FILE "$PASSPHRASE_FILE"
 validate_abs_path TORMAIL_VMAIL_DIR "$VMAIL_DIR"
 if [[ "$VMAIL_DIR" == *%* ]]; then
   echo "Invalid TORMAIL_VMAIL_DIR: must not contain '%'" >&2
@@ -82,6 +85,7 @@ tor_real="$(realpath -m -- "$TOR_DIR")"
 var_lib_tor_real="$(realpath -m -- /var/lib/tor)"
 run_tor_real="$(realpath -m -- /run/tor)"
 secrets_real="$(realpath -m -- "$SECRETS_DIR")"
+pass_real="$(realpath -m -- "$PASSPHRASE_FILE")"
 vmail_real="$(realpath -m -- "$VMAIL_DIR")"
 
 dirs=(
@@ -101,7 +105,7 @@ for sys_dir in /var /var/lib /run /tmp /root /opt /home; do
   done
 done
 
-for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool; do
+for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool /run/tormail /run/dovecot /var/lib/postfix /var/lib/dovecot; do
   for entry in "${dirs[@]}"; do
     entry_label="${entry%%|*}"
     entry_path="${entry#*|}"
@@ -150,8 +154,33 @@ for tor_entry in "/var/lib/tor|$var_lib_tor_real" "/run/tor|$run_tor_real"; do
   done
 done
 
-if [[ ! $MAIL_HOSTNAME =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; then
-  echo "Invalid TORMAIL_HOSTNAME: $MAIL_HOSTNAME" >&2
+validate_hostname() {
+  local host="$1" label
+  if [[ -z "$host" \
+     || "$host" == *$'\n'* \
+     || "$host" == *$'\r'* \
+     || ${#host} -gt 253 \
+     || "$host" == .* \
+     || "$host" == *. \
+     || "$host" == *..* ]]; then
+    echo "Invalid TORMAIL_HOSTNAME: $host" >&2
+    exit 1
+  fi
+  local IFS='.'
+  local -a labels
+  read -r -a labels <<< "$host"
+  for label in "${labels[@]}"; do
+    if [[ ! "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+      echo "Invalid TORMAIL_HOSTNAME: $host" >&2
+      exit 1
+    fi
+  done
+}
+
+validate_hostname "$MAIL_HOSTNAME"
+
+if [[ "$pass_real" == "$secrets_real/active-onion" ]]; then
+  echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not point to $SECRETS_DIR/active-onion" >&2
   exit 1
 fi
 
@@ -161,6 +190,24 @@ if [[ "$ACCOUNT_A" == "$ACCOUNT_B" ]]; then
   echo "TORMAIL_ACCOUNT_A and TORMAIL_ACCOUNT_B must be different" >&2
   exit 1
 fi
+for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
+  if [[ "$(realpath -m -- "$secrets_real/$account")" == "$pass_real" ]]; then
+    echo "Account name collides with TORMAIL_BACKUP_PASSPHRASE_FILE: $account" >&2
+    exit 1
+  fi
+done
+
+assert_no_symlink_path() {
+  local label="$1" path="$2" real="$3"
+  if [[ -L "$path" || "$path" != "$real" ]]; then
+    echo "$label must not be a symlink or traverse symlinked parents; use the canonical path: $path" >&2
+    exit 1
+  fi
+}
+
+assert_no_symlink_path TORMAIL_TOR_DIR "$TOR_DIR" "$tor_real"
+assert_no_symlink_path TORMAIL_SECRETS_DIR "$SECRETS_DIR" "$secrets_real"
+assert_no_symlink_path TORMAIL_VMAIL_DIR "$VMAIL_DIR" "$vmail_real"
 
 if [[ -n "${TORMAIL_ONION_DOMAIN:-}" ]]; then
   onion="$TORMAIL_ONION_DOMAIN"
@@ -221,7 +268,10 @@ from pathlib import Path
 import sys
 
 p = Path(sys.argv[1])
-raw = p.read_bytes().decode("utf-8")
+raw_bytes = p.read_bytes()
+if len(raw_bytes) > 1024:
+    raise SystemExit(f"Secret file must not exceed 1024 bytes: {p.name}")
+raw = raw_bytes.decode("utf-8")
 if "\x00" in raw:
     raise SystemExit(f"Secret file must not contain NUL bytes: {p.name}")
 if "\r" in raw:
@@ -233,24 +283,6 @@ if any(ch.isspace() for ch in body):
     raise SystemExit(f"Secret file must not contain whitespace: {p.name}")
 PY
 }
-
-# Generate random per-account passwords once (idempotent on re-runs).
-for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
-  secret_file="$SECRETS_DIR/$account"
-  if [[ -L "$secret_file" ]]; then
-    echo "Refusing symlink secret file: $secret_file" >&2
-    exit 1
-  fi
-  if [[ -e "$secret_file" && ! -f "$secret_file" ]]; then
-    echo "Invalid non-regular secret file: $secret_file" >&2
-    exit 1
-  fi
-  if [[ ! -s "$secret_file" ]]; then
-    openssl rand -hex 24 > "$secret_file"
-  fi
-  validate_secret_file "$secret_file"
-  chmod 0600 "$secret_file"
-done
 
 active_tmp=""
 probe_dir=""
@@ -274,6 +306,29 @@ commit_atomic_file() {
   active_tmp=""
 }
 
+# Generate random per-account passwords once (idempotent on re-runs).
+for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
+  secret_file="$SECRETS_DIR/$account"
+  if [[ -L "$secret_file" ]]; then
+    echo "Refusing symlink secret file: $secret_file" >&2
+    exit 1
+  fi
+  if [[ -e "$secret_file" && ! -f "$secret_file" ]]; then
+    echo "Invalid non-regular secret file: $secret_file" >&2
+    exit 1
+  fi
+  if [[ ! -s "$secret_file" ]]; then
+    begin_atomic_file "$secret_file"
+    openssl rand -hex 24 > "$active_tmp"
+    validate_secret_file "$active_tmp"
+    commit_atomic_file "$secret_file" 0600 root:root
+  else
+    validate_secret_file "$secret_file"
+    chown root:root -- "$secret_file"
+    chmod 0600 "$secret_file"
+  fi
+done
+
 # Build Dovecot passwd-file with SHA512-CRYPT hashes only (no plaintext stored there).
 begin_atomic_file /etc/dovecot/mail-accounts
 for account in "$ACCOUNT_A" "$ACCOUNT_B"; do
@@ -283,15 +338,16 @@ done > "$active_tmp"
 commit_atomic_file /etc/dovecot/mail-accounts 0640 root:dovecot
 
 # Preserve original distribution configs once.
-if [[ -f /etc/dovecot/dovecot.conf && ! -e /etc/dovecot/dovecot.conf.dist ]]; then
-  cp -a /etc/dovecot/dovecot.conf /etc/dovecot/dovecot.conf.dist
-fi
-if [[ -f /etc/postfix/main.cf && ! -e /etc/postfix/main.cf.dist ]]; then
-  cp -a /etc/postfix/main.cf /etc/postfix/main.cf.dist
-fi
-if [[ -f /etc/postfix/master.cf && ! -e /etc/postfix/master.cf.dist ]]; then
-  cp -a /etc/postfix/master.cf /etc/postfix/master.cf.dist
-fi
+for cfg in /etc/dovecot/dovecot.conf /etc/postfix/main.cf /etc/postfix/master.cf; do
+  dist="${cfg}.dist"
+  if [[ -L "$dist" ]]; then
+    echo "Refusing symlinked backup config file: $dist" >&2
+    exit 1
+  fi
+  if [[ -f "$cfg" && ! -L "$cfg" && ! -e "$dist" && ! -L "$dist" ]]; then
+    cp -a "$cfg" "$dist"
+  fi
+done
 
 begin_atomic_file /etc/dovecot/dovecot.conf
 cat > "$active_tmp" <<EOF

@@ -3,6 +3,7 @@
 # verify its files match the active configuration and Maildir contents.
 # Does not overwrite any live files or restart any services.
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
 require_message=false
@@ -55,6 +56,9 @@ SECRETS_DIR="${TORMAIL_SECRETS_DIR:-/var/lib/tormail-secrets}"
 PASSPHRASE_FILE="${TORMAIL_BACKUP_PASSPHRASE_FILE:-$SECRETS_DIR/backup-passphrase}"
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
 VMAIL_DIR="${TORMAIL_VMAIL_DIR:-/var/vmail}"
+BACKUP_DIR="${TORMAIL_BACKUP_DIR:-}"
+ACCOUNT_A="${TORMAIL_ACCOUNT_A:-user-a}"
+ACCOUNT_B="${TORMAIL_ACCOUNT_B:-user-b}"
 
 validate_abs_path() {
   local label="$1" value="$2"
@@ -75,23 +79,53 @@ validate_abs_path() {
   fi
 }
 
+validate_account() {
+  local name="$1"
+  if [[ ! $name =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+    echo "Invalid account name: $name (use lowercase ASCII, digits, '.', '_', or '-')" >&2
+    exit 1
+  fi
+}
+
 validate_passphrase_file() {
   local file="$1"
   if [[ -L "$file" || ! -f "$file" || ! -s "$file" ]]; then
     echo "Missing, empty, or non-regular backup passphrase file: $file" >&2
     exit 1
   fi
-  local pass_mode
+  local pass_uid pass_mode
+  pass_uid="$(stat -c '%u' -- "$file")"
+  if [[ "$pass_uid" != "0" ]]; then
+    echo "Passphrase file must be owned by root (uid 0), got uid $pass_uid: $file" >&2
+    exit 1
+  fi
   pass_mode="$(stat -c '%a' -- "$file")"
   if [[ "$pass_mode" != "600" && "$pass_mode" != "400" ]]; then
     echo "Insecure permissions on passphrase file ($pass_mode); expected 0600 or 0400: $file" >&2
     exit 1
   fi
   python3 - "$file" <<'PY'
+import os
+import stat
 import sys
 
-with open(sys.argv[1], "rb") as fh:
-    raw = fh.read()
+flags = os.O_RDONLY | os.O_NOFOLLOW
+if hasattr(os, "O_NONBLOCK"):
+    flags |= os.O_NONBLOCK
+fd = os.open(sys.argv[1], flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit("Passphrase file must be a regular file")
+    if st.st_size > 1024:
+        raise SystemExit("Passphrase file must not exceed 1024 bytes")
+except BaseException:
+    os.close(fd)
+    raise
+with os.fdopen(fd, "rb") as fh:
+    raw = fh.read(1025)
+if len(raw) > 1024:
+    raise SystemExit("Passphrase file must not exceed 1024 bytes")
 if b"\x00" in raw:
     raise SystemExit("Passphrase file must not contain NUL bytes")
 if b"\r" in raw:
@@ -114,11 +148,77 @@ if [[ "$VMAIL_DIR" == *%* ]]; then
   echo "Invalid TORMAIL_VMAIL_DIR: must not contain '%'" >&2
   exit 1
 fi
+if [[ -n "$BACKUP_DIR" ]]; then
+  validate_abs_path TORMAIL_BACKUP_DIR "$BACKUP_DIR"
+fi
+
+paths_overlap() {
+  local a="$1" b="$2"
+  [[ "$a" == "$b" || "$a" == "$b"/* || "$b" == "$a"/* ]]
+}
 
 secrets_real="$(realpath -m -- "$SECRETS_DIR")"
 pass_real="$(realpath -m -- "$PASSPHRASE_FILE")"
+tor_real="$(realpath -m -- "$TOR_DIR")"
+vmail_real="$(realpath -m -- "$VMAIL_DIR")"
+var_lib_tor_real="$(realpath -m -- /var/lib/tor)"
+run_tor_real="$(realpath -m -- /run/tor)"
+
 if [[ "$pass_real" == "$secrets_real/active-onion" ]]; then
   echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not point to $SECRETS_DIR/active-onion" >&2
+  exit 1
+fi
+
+for entry in "TORMAIL_ACCOUNT_A|$ACCOUNT_A" "TORMAIL_ACCOUNT_B|$ACCOUNT_B"; do
+  acc_var="${entry%%|*}"
+  acc_val="${entry#*|}"
+  validate_account "$acc_val"
+  acc_real="$(realpath -m -- "$secrets_real/$acc_val")"
+  if [[ "$pass_real" == "$acc_real" ]]; then
+    echo "TORMAIL_BACKUP_PASSPHRASE_FILE ($pass_real) must not point to active account secret ($acc_var)" >&2
+    exit 1
+  fi
+done
+
+pass_forbidden_entries=(
+  "TORMAIL_VMAIL_DIR|$vmail_real"
+  "TORMAIL_TOR_DIR|$tor_real"
+  "/var/lib/tor|$var_lib_tor_real"
+  "/run/tor|$run_tor_real"
+  "/run/tormail|$(realpath -m -- /run/tormail)"
+  "/run/dovecot|$(realpath -m -- /run/dovecot)"
+  "/etc/postfix|$(realpath -m -- /etc/postfix)"
+  "/etc/dovecot|$(realpath -m -- /etc/dovecot)"
+  "/etc/tor|$(realpath -m -- /etc/tor)"
+)
+if [[ -n "$BACKUP_DIR" ]]; then
+  backup_real="$(realpath -m -- "$BACKUP_DIR")"
+  pass_forbidden_entries=("TORMAIL_BACKUP_DIR|$backup_real" "${pass_forbidden_entries[@]}")
+fi
+
+for pass_forbidden in "${pass_forbidden_entries[@]}"; do
+  fb_label="${pass_forbidden%%|*}"
+  fb_path="${pass_forbidden#*|}"
+  if paths_overlap "$pass_real" "$fb_path"; then
+    echo "TORMAIL_BACKUP_PASSPHRASE_FILE ($pass_real) must not overlap $fb_label ($fb_path)" >&2
+    exit 1
+  fi
+done
+
+if [[ -L "$TOR_DIR" || "$TOR_DIR" != "$tor_real" ]]; then
+  echo "TORMAIL_TOR_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $TOR_DIR" >&2
+  exit 1
+fi
+if [[ -L "$VMAIL_DIR" || "$VMAIL_DIR" != "$vmail_real" ]]; then
+  echo "TORMAIL_VMAIL_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $VMAIL_DIR" >&2
+  exit 1
+fi
+if [[ -L "$SECRETS_DIR" || "$SECRETS_DIR" != "$secrets_real" ]]; then
+  echo "TORMAIL_SECRETS_DIR must not be a symlink or traverse symlinked parents; use the canonical path: $SECRETS_DIR" >&2
+  exit 1
+fi
+if [[ -L "$PASSPHRASE_FILE" || "$PASSPHRASE_FILE" != "$pass_real" ]]; then
+  echo "TORMAIL_BACKUP_PASSPHRASE_FILE must not be a symlink or traverse symlinked parents; use the canonical path: $PASSPHRASE_FILE" >&2
   exit 1
 fi
 
@@ -149,6 +249,7 @@ tmp_base="/dev/shm"
 shm_free="$(free_kb_for "$tmp_base" || true)"
 if [[ ! -d "$tmp_base" || ! -w "$tmp_base" || ! "$shm_free" =~ ^[0-9]+$ ]] || (( shm_free < min_kb )); then
   tmp_base="${TMPDIR:-/tmp}"
+  echo "Warning: /dev/shm unavailable or too small (${shm_free:-unknown} KB free, need >= ${min_kb} KB); falling back to $tmp_base" >&2
   fallback_free="$(free_kb_for "$tmp_base" || true)"
   if [[ ! -d "$tmp_base" || ! -w "$tmp_base" || ! "$fallback_free" =~ ^[0-9]+$ ]]; then
     echo "Unable to determine free space in fallback directory: $tmp_base" >&2
@@ -199,7 +300,8 @@ if max_total_bytes <= 0:
 
 total_bytes = 0
 with tarfile.open(sys.argv[1], "r:gz") as tf:
-    for member in tf:
+    while (member := tf.next()) is not None:
+        tf.members.clear()
         if member.name.startswith("/"):
             raise SystemExit(f"Unsafe absolute archive member: {member.name!r}")
         if ".." in PurePosixPath(member.name).parts:
@@ -235,11 +337,13 @@ pairs=(
 for opt_entry in \
   "Postfix sender_access|/etc/postfix/sender_access" \
   "Tor config|/etc/tor/torrc" \
+  "Onion hostname|${TOR_DIR}/hostname" \
+  "Onion public key|${TOR_DIR}/hs_ed25519_public_key" \
   "Onion private key|${TOR_DIR}/hs_ed25519_secret_key"; do
   opt_label="${opt_entry%%|*}"
   opt_path="${opt_entry#*|}"
-  if [[ -f "$opt_path" ]]; then
-    if [[ ! -f "$extract_dir$opt_path" ]]; then
+  if [[ ! -L "$opt_path" && -f "$opt_path" ]]; then
+    if [[ -L "$extract_dir$opt_path" || ! -f "$extract_dir$opt_path" ]]; then
       echo "Missing expected file in restored archive: $opt_label ($opt_path)" >&2
       exit 1
     fi
@@ -290,6 +394,9 @@ else
     *) maildir_cur="" ;;
   esac
   if [[ -n "$maildir_cur" && -d "$maildir_cur" ]]; then
+    prev_dotglob="$(shopt -p dotglob || true)"
+    prev_nullglob="$(shopt -p nullglob || true)"
+    shopt -s dotglob nullglob
     for candidate in "$maildir_cur"/*; do
       [[ -f "$candidate" ]] || continue
       cand_name="$(basename -- "$candidate")"
@@ -298,6 +405,8 @@ else
         break
       fi
     done
+    eval "$prev_dotglob"
+    eval "$prev_nullglob"
   fi
 fi
 

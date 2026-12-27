@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
 TOR_DIR="${TORMAIL_TOR_DIR:-/var/lib/tor/tormail}"
@@ -87,7 +88,7 @@ for sys_dir in /var /var/lib /run /tmp /root /opt /home; do
   done
 done
 
-for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool; do
+for sys_tree in /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /opt/tormail /var/spool /run/tormail /run/dovecot /var/lib/postfix /var/lib/dovecot; do
   for entry in "${dirs[@]}"; do
     entry_label="${entry%%|*}"
     entry_path="${entry#*|}"
@@ -137,6 +138,19 @@ for tor_entry in "/var/lib/tor|$var_lib_tor_real" "/run/tor|$run_tor_real"; do
   done
 done
 
+assert_no_symlink_path() {
+  local label="$1" path="$2" real="$3"
+  if [[ -L "$path" || "$path" != "$real" ]]; then
+    echo "$label must not be a symlink or traverse symlinked parents; use the canonical path: $path" >&2
+    exit 1
+  fi
+}
+
+assert_no_symlink_path TORMAIL_TOR_DIR "$TOR_DIR" "$tor_real"
+assert_no_symlink_path TORMAIL_SECRETS_DIR "$SECRETS_DIR" "$secrets_real"
+assert_no_symlink_path TORMAIL_VMAIL_DIR "$VMAIL_DIR" "$vmail_real"
+assert_no_symlink_path TORMAIL_BACKUP_DIR "$BACKUP_DIR" "$backup_real"
+
 if [[ "$ENABLE_TOR" == "true" ]]; then
   if [[ -n "${TORMAIL_ONION_DOMAIN:-}" ]]; then
     echo "TORMAIL_ONION_DOMAIN must not be set when TORMAIL_ENABLE_TOR=true (would split onion identity)" >&2
@@ -151,24 +165,23 @@ else
 fi
 
 read_numeric_pid() {
-  local pid_file="$1" pid=""
-  if [[ -f "$pid_file" ]]; then
-    pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
-    if [[ "$pid" =~ ^[0-9]+$ ]]; then
-      printf '%s' "$pid"
+  local pid_file="$1" raw=""
+  if [[ ! -L "$pid_file" && -f "$pid_file" ]]; then
+    raw="$(cat -- "$pid_file" 2>/dev/null || true)"
+    if [[ "$raw" =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
     fi
   fi
 }
 
 is_pid_alive() {
   local pid="$1" stat_line="" state=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   kill -0 "$pid" >/dev/null 2>&1 || return 1
-  if [[ -d "/proc/$pid" ]]; then
-    stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
-    stat_line="${stat_line##*) }"
-    state="${stat_line%% *}"
-    [[ "$state" != "Z" ]]
-  fi
+  stat_line="$(cat -- "/proc/$pid/stat" 2>/dev/null)" || return 1
+  stat_line="${stat_line##*) }"
+  state="${stat_line%% *}"
+  [[ -n "$state" && "$state" != "Z" && "$state" != "X" && "$state" != "x" ]]
 }
 
 tor_pid=""
@@ -182,17 +195,19 @@ stop_services() {
   local dovecot_pid=""
   postfix stop >/dev/null 2>&1 || true
   dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
-  if [[ -n "$dovecot_pid" ]] && kill -0 "$dovecot_pid" >/dev/null 2>&1; then
+  if [[ -n "$dovecot_pid" ]] && is_pid_alive "$dovecot_pid"; then
     kill -TERM "$dovecot_pid" >/dev/null 2>&1 || true
     for _ in $(seq 1 20); do
-      if ! kill -0 "$dovecot_pid" >/dev/null 2>&1; then
+      if ! is_pid_alive "$dovecot_pid"; then
         break
       fi
       sleep 0.25
     done
   fi
-  if [[ -n "$tor_pid" ]] && kill -0 "$tor_pid" >/dev/null 2>&1; then
-    kill -TERM "$tor_pid" >/dev/null 2>&1 || true
+  if [[ -n "$tor_pid" ]]; then
+    if is_pid_alive "$tor_pid"; then
+      kill -TERM "$tor_pid" >/dev/null 2>&1 || true
+    fi
     wait "$tor_pid" >/dev/null 2>&1 || true
   fi
 }
@@ -217,6 +232,11 @@ trap cleanup EXIT
 ensure_dir_with_parents "$SECRETS_DIR" root root 0700
 ensure_dir_with_parents "$VMAIL_DIR" root root 0700
 ensure_dir_with_parents "$BACKUP_DIR" root root 0700
+
+assert_no_symlink_path TORMAIL_TOR_DIR "$TOR_DIR" "$tor_real"
+assert_no_symlink_path TORMAIL_SECRETS_DIR "$SECRETS_DIR" "$secrets_real"
+assert_no_symlink_path TORMAIL_VMAIL_DIR "$VMAIL_DIR" "$vmail_real"
+assert_no_symlink_path TORMAIL_BACKUP_DIR "$BACKUP_DIR" "$backup_real"
 
 if [[ "$ENABLE_TOR" == "true" ]]; then
   ensure_dir_with_parents "$TOR_DIR" debian-tor debian-tor 0700
@@ -250,7 +270,7 @@ if [[ "$ENABLE_TOR" == "true" ]]; then
     if [[ -s "$TOR_DIR/hostname" ]]; then
       break
     fi
-    if ! kill -0 "$tor_pid" >/dev/null 2>&1; then
+    if ! is_pid_alive "$tor_pid"; then
       echo "Tor exited unexpectedly before generating hostname" >&2
       exit 1
     fi
@@ -294,7 +314,7 @@ while true; do
     exit 1
   fi
   dovecot_pid="$(read_numeric_pid /run/dovecot/master.pid)"
-  if [[ -z "$dovecot_pid" ]] || ! kill -0 "$dovecot_pid" >/dev/null 2>&1; then
+  if [[ -z "$dovecot_pid" ]] || ! is_pid_alive "$dovecot_pid"; then
     echo "Dovecot process exited unexpectedly" >&2
     exit 1
   fi

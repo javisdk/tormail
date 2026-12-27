@@ -173,7 +173,7 @@ Copy `.env.example` to `.env` before running Docker Compose.
 | `TORMAIL_SECRETS_DIR` | `/var/lib/tormail-secrets` | Private (`0700`) generated account passwords |
 | `TORMAIL_VMAIL_DIR` | `/var/vmail` | Maildir storage root |
 | `TORMAIL_BACKUP_DIR` | `/backup` | Backup destination |
-| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `/var/lib/tormail-secrets/backup-passphrase` | Path to passphrase file (`0600` or `0400`) for symmetric GPG backups |
+| `TORMAIL_BACKUP_PASSPHRASE_FILE` | `${TORMAIL_SECRETS_DIR}/backup-passphrase` | Path to passphrase file (owned by `root` / `uid 0`, mode `0600` or `0400`, max `1024` bytes) for symmetric GPG backups |
 | `TORMAIL_REQUIRE_BACKUP_MOUNT` | `false` (Docker) / `true` (script default) | Require `/backup` to be a mount point |
 
 Never commit `.env`, generated passwords, Tor keys (`hs_ed25519_*`), or backup archives.
@@ -208,13 +208,13 @@ Executed on Linux with Docker Engine, Docker Compose v2, and Python 3.12 (`debia
 | SVG button XML | `python3` (`xml.etree.ElementTree.parse`) | Passed (`5/5` SVGs valid XML) |
 | Shell syntax | `bash -n scripts/*.sh docker/*.sh` | Passed |
 | Python syntax | `python3 -m py_compile scripts/verify-mail.py tests/test_verify_mail.py` | Passed |
-| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`18/18` tests) |
+| Unit tests | `python3 -m unittest discover -s tests -v` | Passed (`29/29` tests) |
 | Compose validation | `docker compose config -q` | Passed |
 | Docker image build | `docker compose build` | Passed |
 | Health check & port isolation | `healthcheck.sh` + `ss -H -ltn ...` | `healthy`; only `127.0.0.1:143`, `127.0.0.1:587` (and `127.0.0.1:9050` with Tor enabled); port `25` closed |
 | Offline SMTP/IMAP policy check | `verify-mail.py send --mode direct --tag smoke1` | `554 Access denied` (unauth + unknown recipient), `235 authenticated`, `554 Relay access denied`, `550 User unknown`, `554 Null sender not allowed`, `553 rejected`, exact IMAP `Subject` verified |
 | Offline IMAP read check | `verify-mail.py read --mode direct --tag smoke1` | Passed (`Tormail SMTP/IMAP verification smoke1`) |
-| Encrypted backup & restore | `backup-encrypted.sh` + `verify-restore.sh` | Passed (`AES256.CFB`, `cmp OK` on Tor config, Postfix config, Dovecot config, mail accounts DB, and Maildir message) |
+| Encrypted backup & restore | `backup-encrypted.sh` + `verify-restore.sh` | Passed (`AES256.CFB`, `cmp OK` on Onion hostname, Onion public key, Onion private key, Tor config, Postfix config, Dovecot config, mail accounts DB, and Maildir message) |
 | Live Tor onion end-to-end | `TORMAIL_ENABLE_TOR=true` + `verify-mail.py send --mode tor --tag tor-e2e --timeout 90` | Passed (`Bootstrapped 100%`, SMTP `587` and IMAP `143` verified via `127.0.0.1:9050` SOCKS5) |
 | Host-level systemd install | Option B manual commands | Verified previously on Ubuntu Server 26.04.1 LTS; not re-run during container packaging |
 

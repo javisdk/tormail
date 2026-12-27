@@ -16,12 +16,14 @@ from contextlib import contextmanager
 from email import policy as email_policy
 from email.message import EmailMessage
 from email.parser import BytesHeaderParser
+import errno
 import imaplib
 import os
 from pathlib import Path
 import re
 import smtplib
 import socket
+import stat
 import struct
 import time
 
@@ -54,7 +56,32 @@ def validate_account(account: str) -> str:
 
 
 def load_password(path: Path) -> str:
-    raw = path.read_bytes().decode("utf-8")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Password file must not be a symlink: {path.name}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Password file must be a regular file: {path.name}")
+        if st.st_size > 1024:
+            raise ValueError(f"Password file must not exceed 1024 bytes: {path.name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        raw_bytes = fh.read(1025)
+    if len(raw_bytes) > 1024:
+        raise ValueError(f"Password file must not exceed 1024 bytes: {path.name}")
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Password file must be valid UTF-8: {path.name}") from exc
     if "\x00" in raw:
         raise ValueError(f"Password file must not contain NUL bytes: {path.name}")
     if "\r" in raw:
@@ -220,7 +247,10 @@ def open_imap(args: argparse.Namespace, onion: str):
         try:
             imap.logout()
         except Exception:
-            pass
+            try:
+                imap.shutdown()
+            except Exception:
+                pass
 
 
 def run_verification(args: argparse.Namespace) -> None:
