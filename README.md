@@ -20,6 +20,8 @@ Tormail packages a single-server internal email stack (Postfix + Dovecot + Maild
 
 ## Architecture
 
+![Tormail mail flow: Thunderbird and K-9 Mail connect through Tor SOCKS to the Tor v3 onion service, which forwards SMTP 587 to loopback Postfix and IMAP 143 to loopback Dovecot; both use Maildir, with a separate AES-256 GPG backup path.](assets/mail-flow.png)
+
 ```mermaid
 flowchart LR
     ClientA["Desktop Client (Thunderbird + Tor SOCKS5)"]
